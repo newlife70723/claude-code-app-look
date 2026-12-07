@@ -273,6 +273,23 @@ function redrawSoon($: EngineInterface): void {
 }
 
 /**
+ * How tall a row of the reply counts: its real height once the engine has
+ * laid it out without space under it (`had` 0, `laid` its onScreen `of`).
+ * Scrolled out of view (onScreen null: `laid` null), a row keeps the height it
+ * last counted: falling back to the estimate there changed the blank rows
+ * under the newest row, which moved the view, which scrolled the row at the
+ * top in and out of view again, so the transcript shook by the difference.
+ * Otherwise (drawn with blank rows under it, or a surface that does not say)
+ * it counts its estimate, which follows the reply as it grows.
+ */
+export function heightOf(had: number, laid: number | null | undefined, known: number | undefined, estimate: number): number {
+  if (had === 0 && typeof laid === 'number') return laid
+  if (laid === null && known !== undefined) return known
+
+  return Math.max(0, estimate)
+}
+
+/**
  * How many blank rows to draw under this row now: none unless it is the
  * newest row of the turn the person's last message started.
  */
@@ -296,10 +313,8 @@ function spaceUnder($: EngineInterface, e: Spaced, estimate: number): number {
     space.order.push(key)
     redrawSoon($)
   }
-  // Its real height once the engine has laid it out without space under it.
-  const had = space.filled.get(key) ?? 0
-  const laid = e.props.onScreen?.of
-  space.heights.set(key, had === 0 && typeof laid === 'number' ? laid : Math.max(0, estimate))
+  const onScreen = e.props.onScreen
+  space.heights.set(key, heightOf(space.filled.get(key) ?? 0, onScreen === null ? null : onScreen?.of, space.heights.get(key), estimate))
   if (space.order[space.order.length - 1] !== key) {
     space.filled.set(key, 0)
 
@@ -472,11 +487,20 @@ function chunksOf(text: string): { text: string; isTable: boolean }[] {
 //   - what the person typed when it starts with "[<id>]";
 //   - an executor's report (by its agent id), or a message an agent named
 //     like a task sent.
+// A tag line may carry the exchange's number, "── [<id>] #41 ──"; a reply
+// part about no task, "── #41 ──". With marks, such a tag line is a link: a
+// click puts "[<id>][41] " ("[41] " without a task) in front of the prompt.
 // No marks (dispatch not installed, any other session): drawn as before.
 
 const MARKS = { plugin: 'dispatch', key: 'marks' } as const
 const TAG_LINE = /^\s*[─━]{2,}\s*\[([^\]\s]+)\]/
+const TAG_NUMBER = /^\s*[─━]{2,}\s*\[[^\]\s]+\]\s*#(\d+)\b/
+const NUMBER_LINE = /^\s*[─━]{2,}\s*#(\d+)\s*[─━]*\s*$/
 const LEADING_TAG = /^\s*\[([^\]\s]+)\]/
+/** A reference already in front of the draft: "[<id>]", "[<id>][41]" or "[41]". */
+const LEADING_REF = /^\[[^\]\s]+\](?:\[\d+\])?\s*/
+/** Where a tag line's link points: never opened by a plain click (the mod answers it); reserved, so never a real site. */
+const REF_SITE = 'https://ref.invalid/'
 const EDGE_ROWS_MAX = 400
 
 /** The marks dispatch keeps, if it does; reading them while drawing redraws the row when they change. */
@@ -488,20 +512,54 @@ async function marksOf($: EngineInterface): Promise<TaskMarks | undefined> {
   }
 }
 
-/** A reply block cut at its tag lines: each part with its task's key in lower case (undefined: no task). */
-export function taskPartsOf(text: string, inherited: string | undefined): { key: string | undefined; isTagged: boolean; text: string }[] {
-  const parts: { key: string | undefined; isTagged: boolean; lines: string[] }[] = [{ key: inherited, isTagged: false, lines: [] }]
+/** A tag line's reference: the task as written (undefined: no task) and the exchange's number. */
+export type Ref = { id: string | undefined; number: string }
+
+/**
+ * A reply block cut at its tag lines: each part with its task's key in lower
+ * case (undefined: no task), and the reference its tag line carries, if any.
+ */
+export function taskPartsOf(text: string, inherited: string | undefined): { key: string | undefined; isTagged: boolean; ref?: Ref; text: string }[] {
+  const parts: { key: string | undefined; isTagged: boolean; ref?: Ref; lines: string[] }[] = [{ key: inherited, isTagged: false, lines: [] }]
   let isFenced = false
   for (const line of text.split(/\r?\n/)) {
     if (FENCE.test(line)) isFenced = !isFenced
     const tag = isFenced ? null : TAG_LINE.exec(line)
-    if (tag !== null) parts.push({ key: (tag[1] ?? '').toLowerCase(), isTagged: true, lines: [line] })
+    const bare = isFenced || tag !== null ? null : NUMBER_LINE.exec(line)
+    if (tag !== null) {
+      const number = TAG_NUMBER.exec(line)?.[1]
+      parts.push({ key: (tag[1] ?? '').toLowerCase(), isTagged: true, ...(number === undefined ? {} : { ref: { id: tag[1], number } }), lines: [line] })
+    } else if (bare !== null) parts.push({ key: undefined, isTagged: true, ref: { id: undefined, number: bare[1] ?? '' }, lines: [line] })
     else parts[parts.length - 1]?.lines.push(line)
   }
 
   return parts
-    .map(one => ({ key: one.key, isTagged: one.isTagged, text: one.lines.join('\n').replace(/^\s*\n/, '').replace(/\s+$/, '') }))
+    .map(one => ({ key: one.key, isTagged: one.isTagged, ...(one.ref === undefined ? {} : { ref: one.ref }), text: one.lines.join('\n').replace(/^\s*\n/, '').replace(/\s+$/, '') }))
     .filter(one => one.text !== '')
+}
+
+/** What a click on a tag line puts in front of the prompt: "[<id>][41] ", or "[41] " for no task. */
+export function refText(ref: Ref): string {
+  return ref.id === undefined ? `[${ref.number}] ` : `[${ref.id}][${ref.number}] `
+}
+
+/** A tag line drawn as markdown whose label is a link: "── [<id>] #41 ──" stays as it reads. */
+export function refLine(line: string, ref: Ref): { text: string; href: string } {
+  const href = `${REF_SITE}${encodeURIComponent(ref.id ?? '-')}/${ref.number}`
+  const label = ref.id === undefined ? `#${ref.number}` : `\\[${ref.id}\\] #${ref.number}`
+  const at = line.indexOf(ref.id === undefined ? `#${ref.number}` : `[${ref.id}]`)
+  const end = line.indexOf(`#${ref.number}`, at) + ref.number.length + 1
+  const before = line.slice(0, at).trim()
+  const after = line.slice(end).trim()
+
+  return { text: [before, `[${label}](${href})`, after].filter(one => one !== '').join(' '), href }
+}
+
+/** Puts the reference in front of the draft (in place of one already there), the rest kept. */
+async function fillRef($: EngineInterface, ref: Ref): Promise<void> {
+  const box = await $.prompt.read().catch(() => undefined)
+  const rest = (box?.text ?? '').replace(LEADING_REF, '')
+  await $.prompt.fill({ text: `${refText(ref)}${rest}` })
 }
 
 // Which reply block came before which, as they were first drawn, and the task
@@ -843,15 +901,32 @@ export const register: Register = on => {
       const above = e.props.isFirstOfReply || id === undefined ? undefined : edges.tail.get(edges.previous.get(id) ?? '')
       const parts = taskPartsOf(e.props.text, above)
       if (id !== undefined) edges.tail.set(id, parts[parts.length - 1]?.key ?? above)
-      if (parts.every(part => part.key === undefined || marks.tasks[part.key] === undefined)) return body(e.props.text, 0, 1)
+      if (parts.every(part => part.ref === undefined && (part.key === undefined || marks.tasks[part.key] === undefined))) return body(e.props.text, 0, 1)
       const columns = e.viewport?.columns ?? 80
+      // A part whose tag line carries a number: that line a link (a click fills the prompt), the rest as before.
+      const partBody = (part: (typeof parts)[number], at: number, less: number, marginTop: number): RenderElement => {
+        if (part.ref === undefined) return body(part.text, less, marginTop)
+        const ref = part.ref
+        const [first = '', ...others] = part.text.split('\n')
+        const line = refLine(first, ref)
+        const rest = others.join('\n').replace(/^\s*\n/, '')
+
+        return (
+          <Box marginTop={marginTop} flexDirection="column">
+            <Box paddingLeft={1}>
+              <Markdown key={`ref-${at}-${ref.number}`} text={line.text} pressableLinks={[line.href]} onLinkPress={() => void fillRef($, ref).catch(() => undefined)} />
+            </Box>
+            {rest.trim() === '' ? null : body(rest, less, 0)}
+          </Box>
+        )
+      }
 
       return (
         <Box flexDirection="column">
-          {parts.map(part => {
+          {parts.map((part, at) => {
             const mark = part.key === undefined ? undefined : marks.tasks[part.key]
-            if (mark === undefined) return body(part.text, 0, 1)
-            const inner = body(part.text, 2, 0)
+            if (mark === undefined) return partBody(part, at, 0, 1)
+            const inner = partBody(part, at, 2, 0)
 
             return (
               <Box marginTop={1} flexDirection="column">

@@ -138,6 +138,62 @@ test('a table in a reply gets the whole width of the pane, the text around it th
   await reply.unmount()
 })
 
+test('the blank rows under the newest row stay the same while a row at the top scrolls in and out of view (no shaking)', async ($, on) => {
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+
+    return <Text>engine</Text>
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.scroll', () => ({}) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const viewport = { columns: 100, rows: 40, isFullscreen: true }
+  const blankOf = async (row: { drawn: () => Promise<unknown> }): Promise<number | undefined> => {
+    const heights: number[] = []
+    const walk = (node: unknown): void => {
+      if (typeof node !== 'object' || node === null) return
+      const one = node as { type?: string; props?: { height?: unknown }; children?: unknown }
+      if (one.type === 'Box' && typeof one.props?.height === 'number') heights.push(one.props.height)
+      for (const child of Array.isArray(one.children) ? one.children : [one.children]) walk(child)
+    }
+    walk(await row.drawn())
+
+    return heights.at(-1)
+  }
+
+  // The person types; the turn runs; the bubble is drawn and becomes the top.
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  const submitting = $.prompt.submit({ text: 'go', origin: { kind: 'composer' }, wait: false } as never)
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+  const bubble = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'UserMessage', requestId: 'u1', viewport, props: { text: 'go', origin: { kind: 'composer' }, isExpanded: false } as never })
+  await submitting
+  await bubble.unmount()
+
+  // A tool row laid out 3 rows tall (its estimate is 1), then the newest row of the reply.
+  const tool = { tool_use_id: 'k1', tool: 'Read', input: { file_path: 'C:\\work\\a.ts' }, isRunning: false, isErrored: false, isInterrupted: false }
+  const drawTool = async (onScreen: unknown) => {
+    const row = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'ToolUse', requestId: 'k1', viewport, props: { ...tool, onScreen } as never })
+    await row.unmount()
+  }
+  const drawReply = async (): Promise<number | undefined> => {
+    const row = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'AssistantMessage', requestId: 'a1', viewport, props: { text: 'Done.', isFirstOfReply: true } })
+    const blank = await blankOf(row)
+    await row.unmount()
+
+    return blank
+  }
+  await drawTool({ first: 0, last: 2, of: 3 })
+  await drawReply()
+  // Drawn again (now with its blank rows): the number it settles on.
+  const settledBlank = await drawReply()
+  expect(typeof settledBlank).toBe('number')
+  // The tool row scrolls out of view (onScreen null), then back: the blank rows do not change.
+  await drawTool(null)
+  expect(await drawReply()).toBe(settledBlank)
+  await drawTool({ first: 2, last: 2, of: 3 })
+  expect(await drawReply()).toBe(settledBlank)
+})
+
 // What the dispatch mod gives in a manager session: two made-up tasks.
 const MARKS = {
   tasks: {
@@ -235,9 +291,50 @@ test('without task marks (no dispatch, or not its manager session) a tagged repl
     component: 'AssistantMessage',
     requestId: 'n1',
     viewport: { columns: 100, rows: 40 },
-    props: { text: '── [TASK-A] ──\nAbout A.', isFirstOfReply: true },
+    props: { text: '── [TASK-A] #41 ──\nAbout A.', isFirstOfReply: true },
   })
   expect(await edgeTexts(reply)).toEqual([])
-  expect((await reply.findAll({ type: 'Markdown' })).map(one => one.props.text)).toEqual(['── [TASK-A] ──\nAbout A.'])
+  expect((await reply.findAll({ type: 'Markdown' })).map(one => one.props.text)).toEqual(['── [TASK-A] #41 ──\nAbout A.'])
+  await reply.unmount()
+})
+
+test('with task marks, a numbered tag line is a link: a click puts "[<id>][n] " in front of the draft', async ($, on) => {
+  marks(on, MARKS)
+  let draft = '[TASK-B] old words'
+  const fills: string[] = []
+  on('prompt.read', () => ({ value: { text: draft } }) as never)
+  on('prompt.fill', (_, e) => {
+    fills.push(e.text)
+    draft = e.text
+
+    return { isFilled: true }
+  })
+  const text = ['── #40 ──', 'Nothing about a task.', '', '── [TASK-A] #41 ──', 'About A.', '', '── [task-b] ──', 'About B.'].join('\n')
+  const reply = await $.ui.mount({
+    plugin: 'app-look',
+    surface: 'terminal',
+    component: 'AssistantMessage',
+    requestId: 'r1',
+    viewport: { columns: 100, rows: 40 },
+    props: { text, isFirstOfReply: true },
+  })
+  // The edges are as before: A, then B; the "#40" part has none.
+  expect(await edgeTexts(reply)).toEqual(['● #e0af4f', '┃ #7aa2f7', '● #4ec98a', '┃ #f7768e'])
+  const texts = (await reply.findAll({ type: 'Markdown' })).map(one => one.props.text)
+  expect(texts).toEqual([
+    '── [#40](https://ref.invalid/-/40) ──',
+    'Nothing about a task.',
+    '── [\\[TASK-A\\] #41](https://ref.invalid/TASK-A/41) ──',
+    'About A.',
+    '── [task-b] ──\nAbout B.',
+  ])
+  // A click on A's link: the old reference is replaced, the words kept.
+  await $.ui.press({ plugin: 'app-look', key: 'ref-1-41', requestId: 'r1', link: { href: 'https://ref.invalid/TASK-A/41' } })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  expect(fills).toEqual(['[TASK-A][41] old words'])
+  // The no-task line: "[40] ".
+  await $.ui.press({ plugin: 'app-look', key: 'ref-0-40', requestId: 'r1', link: { href: 'https://ref.invalid/-/40' } })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  expect(fills).toEqual(['[TASK-A][41] old words', '[40] old words'])
   await reply.unmount()
 })
