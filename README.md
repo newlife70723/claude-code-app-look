@@ -29,9 +29,15 @@ This is an unofficial mod, not made or supported by Anthropic.
 
 ## Install
 
-The repository is not on GitHub yet, so install it from a local copy: put this folder at `~/.claude/skills/app-look` (the files `.claude-plugin/plugin.json`, `hooks/`, `scripts/`, `tests/`), then start Claude Code again. Mods there load only when Claude starts.
+At the prompt of a Claude Code terminal session:
 
-Once it is published:
+```
+/plugin install app-look --marketplace newlife70723/claude-code-app-look
+```
+
+Answer `y` to add the marketplace, then choose a scope (the user scope makes it load in every session).
+
+From a shell:
 
 ```
 claude plugin install app-look --marketplace newlife70723/claude-code-app-look
