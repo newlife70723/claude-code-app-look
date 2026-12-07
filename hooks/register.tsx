@@ -1,4 +1,5 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderComponent, RenderElement, ResolveInput } from 'claude-code'
+import type { TaskMark, TaskMarks } from '../types'
 
 // The terminal's conversation, laid out the way the Claude Code app lays it:
 //   - what the person typed is a bubble on the right;
@@ -460,7 +461,152 @@ function chunksOf(text: string): { text: string; isTable: boolean }[] {
     .filter(one => one.text !== '')
 }
 
+// ---- task edges (only where the dispatch mod gives task marks) --------------
+//
+// In a dispatch manager session, dispatch keeps how each task is marked: a
+// fixed edge colour and a status light. A row that belongs to a task gets a
+// coloured edge on its left, the light on the edge's first row:
+//   - the parts of a reply that start with a tag line "── [<id>] ──" (a part
+//     with no tag line takes the colour of the part above it in the same
+//     reply; text before any tag line, none);
+//   - what the person typed when it starts with "[<id>]";
+//   - an executor's report (by its agent id), or a message an agent named
+//     like a task sent.
+// No marks (dispatch not installed, any other session): drawn as before.
+
+const MARKS = { plugin: 'dispatch', key: 'marks' } as const
+const TAG_LINE = /^\s*[─━]{2,}\s*\[([^\]\s]+)\]/
+const LEADING_TAG = /^\s*\[([^\]\s]+)\]/
+const EDGE_ROWS_MAX = 400
+
+/** The marks dispatch keeps, if it does; reading them while drawing redraws the row when they change. */
+async function marksOf($: EngineInterface): Promise<TaskMarks | undefined> {
+  try {
+    return (await $.state.get(MARKS)).value
+  } catch {
+    return undefined
+  }
+}
+
+/** A reply block cut at its tag lines: each part with its task's key in lower case (undefined: no task). */
+export function taskPartsOf(text: string, inherited: string | undefined): { key: string | undefined; isTagged: boolean; text: string }[] {
+  const parts: { key: string | undefined; isTagged: boolean; lines: string[] }[] = [{ key: inherited, isTagged: false, lines: [] }]
+  let isFenced = false
+  for (const line of text.split(/\r?\n/)) {
+    if (FENCE.test(line)) isFenced = !isFenced
+    const tag = isFenced ? null : TAG_LINE.exec(line)
+    if (tag !== null) parts.push({ key: (tag[1] ?? '').toLowerCase(), isTagged: true, lines: [line] })
+    else parts[parts.length - 1]?.lines.push(line)
+  }
+
+  return parts
+    .map(one => ({ key: one.key, isTagged: one.isTagged, text: one.lines.join('\n').replace(/^\s*\n/, '').replace(/\s+$/, '') }))
+    .filter(one => one.text !== '')
+}
+
+// Which reply block came before which, as they were first drawn, and the task
+// each one ended on: so a part with no tag line carries on the task above it
+// across a tool call. Known only for what was drawn while this copy was loaded.
+const edges = {
+  last: undefined as string | undefined,
+  seen: new Set<string>(),
+  previous: new Map<string, string>(),
+  tail: new Map<string, string | undefined>(),
+}
+
+/**
+ * The task a user-role row belongs to: what the person typed starting with
+ * "[<id>]", an executor's report (by its agent id), or a message an agent
+ * named like a task sent; none without marks.
+ */
+export function userMarkOf(
+  marks: TaskMarks | undefined,
+  props: { text: string; origin: { kind: string }; isExpanded: boolean; task?: { id?: string }; from?: { name: string } },
+): TaskMark | undefined {
+  if (marks === undefined) return undefined
+  if (props.origin.kind === 'composer') {
+    const tag = props.isExpanded ? null : LEADING_TAG.exec(props.text)
+
+    return tag === null ? undefined : marks.tasks[(tag[1] ?? '').toLowerCase()]
+  }
+  const byAgent = props.task?.id === undefined ? undefined : marks.agents[props.task.id]
+  const key = byAgent ?? props.from?.name.toLowerCase()
+
+  return key === undefined ? undefined : marks.tasks[key]
+}
+
+/**
+ * `node` with a coloured edge on its left, as tall as `node` (the edge is laid
+ * over the left column and clipped there): the status light on its first row.
+ */
+function edged($: EngineInterface, e: ResolveInput<RenderComponent, 'terminal'>, node: RenderElement, mark: TaskMark, hasLight: boolean, rows: number): RenderElement {
+  const { Box, Text } = $.ui.resolve(e)
+  const count = Math.min(EDGE_ROWS_MAX, Math.max(1, rows))
+  const rest = Array.from({ length: count }, () => '┃').join('\n')
+
+  return (
+    <Box position="relative" paddingLeft={2} flexDirection="column">
+      <Box position="absolute" top={0} left={0} bottom={0} width={1} overflow="hidden" flexDirection="column">
+        {hasLight ? <Text color={mark.light}>●</Text> : <Text color={mark.colour}>┃</Text>}
+        <Text color={mark.colour}>{rest}</Text>
+      </Box>
+      {node}
+    </Box>
+  )
+}
+
+/** A reply's text and lists, laid out as entries: the body of a reply. */
+function drawnAt(
+  $: EngineInterface,
+  e: ResolveInput<RenderComponent, 'terminal'>,
+  parts: Part[],
+  width: number | undefined,
+  wide: number | undefined,
+  outer: number | undefined,
+  marginTop: number,
+): RenderElement {
+  const { Box, Markdown, Text } = $.ui.resolve(e)
+
+  return (
+    <Box marginTop={marginTop} paddingLeft={1} flexDirection="column" width={outer}>
+      {parts.map((part, at) =>
+        part.kind === 'text' ? (
+          <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
+            {chunksOf(part.text).map((chunk, nth) => (
+              // A table is laid out for the whole width of the pane: held
+              // to the reading width, its rows break in two.
+              <Box marginTop={nth > 0 ? 1 : 0} flexDirection="column" width={chunk.isTable ? wide : width}>
+                <Markdown text={chunk.text} />
+              </Box>
+            ))}
+          </Box>
+        ) : (
+          <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
+            {part.items.map((item, nth) => {
+              const indent = item.level * MARK_COLUMNS
+              const room = width === undefined ? undefined : Math.max(12, width - 1 - indent - MARK_COLUMNS)
+              const mark = item.mark !== '' ? item.mark : item.level === 0 ? '•' : '◦'
+
+              return (
+                <Box marginTop={nth > 0 && part.isRoomy && item.level === 0 ? 1 : 0} paddingLeft={indent}>
+                  <Box width={MARK_COLUMNS} flexShrink={0}>
+                    <Text>{mark}</Text>
+                  </Box>
+                  <Box flexDirection="column" flexGrow={1} flexShrink={1} width={room}>
+                    <Markdown text={item.text} />
+                  </Box>
+                </Box>
+              )
+            })}
+          </Box>
+        ),
+      )}
+    </Box>
+  )
+}
+
 export const register: Register = on => {
+
   on('session.start', ($, e, next) => {
     if (e.isInteractive && e.surface === 'terminal' && !thumb.isWatching) {
       try {
@@ -644,12 +790,15 @@ export const register: Register = on => {
       )
     })()
     const rows = e.surface === 'terminal' ? spaceUnder($, e, 4 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)) : 0
-    if (rows === 0) return node
+    // A row that belongs to a task (dispatch's marks): its edge.
+    const mark = e.surface === 'terminal' ? userMarkOf(await marksOf($), e.props) : undefined
+    const shown = mark === undefined || e.surface !== 'terminal' ? node : edged($, e, node, mark, true, 6 + rowsOf(e.props.text, e.viewport?.columns ?? 80))
+    if (rows === 0) return shown
     const { Box } = $.ui.resolve(e)
 
     return (
       <Box flexDirection="column">
-        {node}
+        {shown}
         <Box height={rows} />
       </Box>
     )
@@ -659,60 +808,57 @@ export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
-      const { Box, Markdown, Text } = $.ui.resolve(e)
-      const columns = e.viewport?.columns
-      const width = columns === undefined ? undefined : Math.min(columns - 1, READING_COLUMNS)
-      const parts = partsOf(e.props.text)
-      // The room a table gets, and with one in it the whole reply's box.
-      const wide = columns === undefined ? undefined : columns - 2
-      const outer = TABLE_ROW.test(e.props.text) ? wide : width
+      const { Box, Markdown } = $.ui.resolve(e)
       const id = e.requestId
       if (id !== undefined && !run.seen.has(id)) {
         run.seen.add(id)
         if (run.isTurnRunning) run.latest = id
       }
-      if (id !== undefined && run.notes.has(id)) {
-        return (
-          <Box marginTop={1} paddingLeft={1} flexDirection="column" width={outer}>
-            <Markdown text={e.props.text} dimColor />
-          </Box>
-        )
+      // The reply's text drawn at the reading width, `less` columns narrower (an edge takes two).
+      const body = (text: string, less: number, marginTop: number): RenderElement => {
+        const columns = e.viewport?.columns === undefined ? undefined : e.viewport.columns - less
+        const width = columns === undefined ? undefined : Math.min(columns - 1, READING_COLUMNS)
+        const parts = partsOf(text)
+        // The room a table gets, and with one in it the whole reply's box.
+        const wide = columns === undefined ? undefined : columns - 2
+        const outer = TABLE_ROW.test(text) ? wide : width
+        if (id !== undefined && run.notes.has(id)) {
+          return (
+            <Box marginTop={marginTop} paddingLeft={1} flexDirection="column" width={outer}>
+              <Markdown text={text} dimColor />
+            </Box>
+          )
+        }
+
+        return drawnAt($, e, parts, width, wide, outer, marginTop)
       }
+      // A block that belongs to tasks (dispatch's marks): each part with its task's edge.
+      const marks = await marksOf($)
+      if (marks === undefined) return body(e.props.text, 0, 1)
+      if (id !== undefined && !edges.seen.has(id)) {
+        edges.seen.add(id)
+        if (!e.props.isFirstOfReply && edges.last !== undefined) edges.previous.set(id, edges.last)
+        edges.last = id
+      }
+      const above = e.props.isFirstOfReply || id === undefined ? undefined : edges.tail.get(edges.previous.get(id) ?? '')
+      const parts = taskPartsOf(e.props.text, above)
+      if (id !== undefined) edges.tail.set(id, parts[parts.length - 1]?.key ?? above)
+      if (parts.every(part => part.key === undefined || marks.tasks[part.key] === undefined)) return body(e.props.text, 0, 1)
+      const columns = e.viewport?.columns ?? 80
 
       return (
-        <Box marginTop={1} paddingLeft={1} flexDirection="column" width={outer}>
-          {parts.map((part, at) =>
-            part.kind === 'text' ? (
-              <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
-                {chunksOf(part.text).map((chunk, nth) => (
-                  // A table is laid out for the whole width of the pane: held
-                  // to the reading width, its rows break in two.
-                  <Box marginTop={nth > 0 ? 1 : 0} flexDirection="column" width={chunk.isTable ? wide : width}>
-                    <Markdown text={chunk.text} />
-                  </Box>
-                ))}
-              </Box>
-            ) : (
-              <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
-                {part.items.map((item, nth) => {
-                  const indent = item.level * MARK_COLUMNS
-                  const room = width === undefined ? undefined : Math.max(12, width - 1 - indent - MARK_COLUMNS)
-                  const mark = item.mark !== '' ? item.mark : item.level === 0 ? '•' : '◦'
+        <Box flexDirection="column">
+          {parts.map(part => {
+            const mark = part.key === undefined ? undefined : marks.tasks[part.key]
+            if (mark === undefined) return body(part.text, 0, 1)
+            const inner = body(part.text, 2, 0)
 
-                  return (
-                    <Box marginTop={nth > 0 && part.isRoomy && item.level === 0 ? 1 : 0} paddingLeft={indent}>
-                      <Box width={MARK_COLUMNS} flexShrink={0}>
-                        <Text>{mark}</Text>
-                      </Box>
-                      <Box flexDirection="column" flexGrow={1} flexShrink={1} width={room}>
-                        <Markdown text={item.text} />
-                      </Box>
-                    </Box>
-                  )
-                })}
+            return (
+              <Box marginTop={1} flexDirection="column">
+                {edged($, e, inner, mark, part.isTagged, rowsOf(part.text, Math.min(columns - 4, READING_COLUMNS)) + 2)}
               </Box>
-            ),
-          )}
+            )
+          })}
         </Box>
       )
     })()
