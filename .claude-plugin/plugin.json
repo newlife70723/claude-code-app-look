@@ -1,0 +1,5 @@
+{
+  "name": "app-look",
+  "version": "0.1.0",
+  "description": "Lays the terminal conversation out like the Claude Code app: your messages as bubbles on the right, replies as clean text, tool calls as quiet one-line rows"
+}

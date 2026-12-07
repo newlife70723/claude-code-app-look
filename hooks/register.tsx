@@ -1,0 +1,840 @@
+import type { EngineInterface, Register } from 'claude-code'
+
+// The terminal's conversation, laid out the way the Claude Code app lays it:
+//   - what the person typed is a bubble on the right;
+//   - a reply is clean text at a reading width, with no bullet;
+//   - a tool call is one quiet line (a mark, a verb, what it worked on), and
+//     the output of the calls that only look things up is folded away;
+//   - the line that closes a turn says "Worked for 3s".
+// ctrl+o still shows everything in full: every hook here passes when the row
+// is drawn expanded.
+
+const BUBBLE = '#343b4a'
+const READING_COLUMNS = 104
+const BUBBLE_SHARE = 0.72
+const BUBBLE_MAX_LINES = 14
+const OUTPUT_LINES = 3
+
+/** The calls drawn as one quiet line; any other keeps the engine's row. */
+const QUIET = new Set([
+  'Read',
+  'Edit',
+  'Write',
+  'NotebookEdit',
+  'Bash',
+  'PowerShell',
+  'Grep',
+  'Glob',
+  'WebFetch',
+  'WebSearch',
+  'Skill',
+  'ToolSearch',
+])
+/** Of those, the ones whose result is folded away: they only look things up. */
+const FOLDED = new Set(['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Skill', 'ToolSearch'])
+const SHELLS = new Set(['Bash', 'PowerShell'])
+
+function isQuiet(tool: string): boolean {
+  return QUIET.has(tool) || tool.startsWith('mcp__')
+}
+
+/** How many terminal cells a character takes: two for a wide (CJK) one. */
+function cellsOf(char: string): number {
+  const code = char.codePointAt(0) ?? 0
+  const isWide =
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) ||
+    (code >= 0x1f300 && code <= 0x1faff) ||
+    (code >= 0x20000 && code <= 0x3fffd)
+
+  return isWide ? 2 : 1
+}
+
+function widthOf(line: string): number {
+  let cells = 0
+  for (const char of line) cells += cellsOf(char)
+
+  return cells
+}
+
+function field(input: unknown, name: string): string {
+  if (typeof input !== 'object' || input === null) return ''
+  const value: unknown = (input as Record<string, unknown>)[name]
+
+  return typeof value === 'string' ? value : ''
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[\\/]/).filter(part => part !== '')
+
+  return parts[parts.length - 1] ?? path
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+type Row = { done: string; doing: string; what: string }
+
+/** A call in a few words: what it did, what it is doing, and to what. */
+function rowOf(tool: string, input: unknown): Row {
+  if (tool === 'Read') return { done: 'Read', doing: 'Reading', what: baseName(field(input, 'file_path')) }
+  if (tool === 'Edit' || tool === 'NotebookEdit') {
+    const path = field(input, 'file_path') || field(input, 'notebook_path')
+
+    return { done: 'Edited', doing: 'Editing', what: baseName(path) }
+  }
+  if (tool === 'Write') return { done: 'Wrote', doing: 'Writing', what: baseName(field(input, 'file_path')) }
+  if (SHELLS.has(tool)) {
+    // What the command is for, where the model said; the command itself otherwise.
+    const what = oneLine(field(input, 'description')) || oneLine(field(input, 'command'))
+
+    return { done: 'Ran', doing: 'Running', what }
+  }
+  if (tool === 'Grep') return { done: 'Searched for', doing: 'Searching for', what: field(input, 'pattern') }
+  if (tool === 'Glob') return { done: 'Looked for files', doing: 'Looking for files', what: field(input, 'pattern') }
+  if (tool === 'WebFetch') return { done: 'Fetched', doing: 'Fetching', what: field(input, 'url') }
+  if (tool === 'WebSearch') return { done: 'Searched the web for', doing: 'Searching the web for', what: field(input, 'query') }
+  if (tool === 'Skill') return { done: 'Used skill', doing: 'Loading skill', what: field(input, 'skill') }
+  if (tool === 'ToolSearch') return { done: 'Looked up tools', doing: 'Looking up tools', what: field(input, 'query') }
+  if (tool.startsWith('mcp__')) {
+    const [, server = '', ...name] = tool.split('__')
+
+    return { done: 'Used', doing: 'Using', what: `${server.replace(/_/g, ' ')}: ${name.join(' ').replace(/_/g, ' ')}` }
+  }
+
+  return { done: 'Used', doing: 'Using', what: tool }
+}
+
+/** The last lines a shell command printed, and how many came before them. */
+function tailOf(output: unknown): { lines: string[]; hidden: number } {
+  const text = [field(output, 'stdout'), field(output, 'stderr')].filter(part => part.trim() !== '').join('\n')
+  const all = text.split(/\r?\n/).filter(line => line.trim() !== '')
+
+  return { lines: all.slice(-OUTPUT_LINES), hidden: Math.max(0, all.length - OUTPUT_LINES) }
+}
+
+type Item = { level: number; mark: string; text: string }
+type Part = { kind: 'text'; text: string } | { kind: 'list'; items: Item[]; isRoomy: boolean }
+
+const ITEM = /^(\s*)([-*+]|\d{1,3}[.)])\s+(\S.*)$/
+const FENCE = /^\s*(```|~~~)/
+const MARK_COLUMNS = 4
+const ROOMY_FROM = 56
+
+/**
+ * A reply cut into its lists and everything else, so a list can be laid out
+ * as entries: a mark in a column of its own, the entry's text beside it, its
+ * wrapped lines under the text and never under the mark. A code fence is
+ * never read as a list.
+ */
+function partsOf(markdown: string): Part[] {
+  const parts: Part[] = []
+  let plain: string[] = []
+  let items: Item[] = []
+  let hasGap = false
+  let isFenced = false
+  const endPlain = (): void => {
+    const text = plain.join('\n').replace(/^\s*\n/, '').replace(/\s+$/, '')
+    if (text !== '') parts.push({ kind: 'text', text })
+    plain = []
+  }
+  const endList = (): void => {
+    if (items.length === 0) return
+    const isRoomy = hasGap || items.some(item => item.text.includes('\n') || widthOf(item.text) > ROOMY_FROM)
+    parts.push({ kind: 'list', items, isRoomy })
+    items = []
+    hasGap = false
+  }
+  const lines = markdown.split(/\r?\n/)
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at] ?? ''
+    if (FENCE.test(line)) {
+      // A fence under an entry belongs to it; any other is plain text.
+      const last = items[items.length - 1]
+      if (last !== undefined && /^\s{2,}/.test(line)) {
+        last.text += `\n${line.trim()}`
+        isFenced = !isFenced
+        continue
+      }
+      endList()
+      isFenced = !isFenced
+      plain.push(line)
+      continue
+    }
+    if (isFenced) {
+      const last = items[items.length - 1]
+      if (last !== undefined) last.text += `\n${line.replace(/^\s{2,4}/, '')}`
+      else plain.push(line)
+      continue
+    }
+    const found = ITEM.exec(line)
+    if (found !== null) {
+      if (items.length === 0) endPlain()
+      const indent = (found[1] ?? '').replace(/\t/g, '    ').length
+      const mark = found[2] ?? '-'
+      items.push({ level: indent >= 5 ? 2 : indent >= 2 ? 1 : 0, mark: /\d/.test(mark) ? mark : '', text: found[3] ?? '' })
+      continue
+    }
+    const last = items[items.length - 1]
+    if (last !== undefined) {
+      if (line.trim() === '') {
+        // A blank line stays in the list only when an entry follows it.
+        const following = lines.slice(at + 1).find(one => one.trim() !== '') ?? ''
+        if (ITEM.test(following) || /^\s{2,}\S/.test(following)) {
+          hasGap = true
+          continue
+        }
+      } else if (/^\s{2,}\S/.test(line)) {
+        last.text += `\n${line.trim()}`
+        continue
+      }
+      endList()
+    }
+    plain.push(line)
+  }
+  endList()
+  endPlain()
+
+  return parts
+}
+
+// Which replies are working notes: text the model wrote and then went on to
+// call a tool, as against the answer a turn ends on. Known only for what was
+// written while this copy of the mod was loaded; anything older draws bright.
+const run = {
+  isTurnRunning: false,
+  // The newest reply text drawn in the running turn, not yet followed by a call.
+  latest: undefined as string | undefined,
+  seen: new Set<string>(),
+  notes: new Set<string>(),
+}
+
+// A new message of the person's goes to the top of the window, as in the app,
+// and the reply grows under it. The engine moves a transcript row only where
+// the transcript scrolls (the fullscreen terminal) and only in answer to the
+// person's own input, so the move is asked for inside the prompt.submit hook,
+// once the new row has been drawn. (A session.append hook is too late: there
+// the engine answers 'not person-initiated'.)
+// What came of each try is kept in ~/.claude/app-look-log.txt.
+const top = {
+  logged: new Set<string>(),
+  writes: Promise.resolve() as Promise<unknown>,
+  // Told the id of the next message row drawn for the first time.
+  waiter: undefined as ((id: string) => void) | undefined,
+}
+
+// A view scrolls no further than its content: a message just typed is the
+// last thing there is, so it cannot rise to the top by itself. As the app
+// does, the mod keeps blank rows under the newest row of the reply, as many
+// as the window has left below the message and what was answered so far;
+// they shrink as the reply grows and are gone once it fills the window.
+const RESERVED_ROWS = 8 // the prompt, its rule and hints, the working line
+const space = {
+  // The row of the message at the top, as `component:requestId`; undefined
+  // until the person types one while this copy of the mod is loaded.
+  anchor: undefined as string | undefined,
+  // The rows drawn since, in the order they came, and how tall each is.
+  order: [] as string[],
+  heights: new Map<string, number>(),
+  // How many blank rows each was last drawn with.
+  filled: new Map<string, number>(),
+  // Rows of earlier turns: never given space.
+  old: new Set<string>(),
+  endedAt: 0,
+  isDue: false,
+}
+
+type Spaced = {
+  component: string
+  requestId?: string
+  viewport?: { rows: number; isFullscreen?: boolean }
+  props: { onScreen?: { of: number } | null }
+}
+
+/** Every row draws again soon: the one that was last gives its space up. */
+function redrawSoon($: EngineInterface): void {
+  if (space.isDue) return
+  space.isDue = true
+  try {
+    $.clock.after(20, () => {
+      space.isDue = false
+      $.ui.invalidate('ui.render')
+    })
+  } catch {
+    space.isDue = false
+  }
+}
+
+/**
+ * How many blank rows to draw under this row now: none unless it is the
+ * newest row of the turn the person's last message started.
+ */
+function spaceUnder($: EngineInterface, e: Spaced, estimate: number): number {
+  const key = `${e.component}:${e.requestId ?? ''}`
+  if (space.anchor === undefined) {
+    space.old.add(key)
+
+    return 0
+  }
+  if (e.viewport?.isFullscreen !== true || e.requestId === undefined || space.old.has(key)) return 0
+  if (!space.order.includes(key)) {
+    // A row not seen before is the reply's next one only while the turn runs
+    // (or just ended): at any other time it is an old row scrolled into view.
+    const isLive = run.isTurnRunning || Date.now() - space.endedAt < 3000
+    if (!isLive) {
+      space.old.add(key)
+
+      return 0
+    }
+    space.order.push(key)
+    redrawSoon($)
+  }
+  // Its real height once the engine has laid it out without space under it.
+  const had = space.filled.get(key) ?? 0
+  const laid = e.props.onScreen?.of
+  space.heights.set(key, had === 0 && typeof laid === 'number' ? laid : Math.max(0, estimate))
+  if (space.order[space.order.length - 1] !== key) {
+    space.filled.set(key, 0)
+
+    return 0
+  }
+  let used = 0
+  for (const rows of space.heights.values()) used += rows
+  const fill = Math.max(0, e.viewport.rows - RESERVED_ROWS - used)
+  space.filled.set(key, fill)
+  if (e.component === 'UserMessage' || e.component === 'TurnDuration') {
+    logTop($, `space under ${e.component}: window ${e.viewport.rows}, reply so far ${used}, blank ${fill}, rows ${space.order.length}`)
+  }
+
+  return fill
+}
+
+/** The message just typed becomes the one at the top. */
+function anchorAt(key: string): void {
+  for (const one of space.order) space.old.add(one)
+  space.anchor = key
+  space.order = [key]
+  space.heights.clear()
+  space.filled.clear()
+}
+
+/** About how many rows a text takes at a width. */
+function rowsOf(text: string, width: number): number {
+  let rows = 0
+  for (const line of text.split(/\r?\n/)) rows += Math.max(1, Math.ceil(widthOf(line) / Math.max(10, width)))
+
+  return rows
+}
+
+function logTop($: EngineInterface, line: string): void {
+  top.writes = top.writes
+    .then(async () => {
+      const home = await $.env.get('USERPROFILE')
+      if (home === undefined) return
+      const path = `${home}\\.claude\\app-look-log.txt`
+      const had = await $.fs.read(path).catch(() => '')
+      const now = await $.clock.now()
+      await $.fs.write(path, `${had.slice(-12_000)}${new Date(now).toISOString().slice(11, 23)} ${line.slice(0, 240)}\n`)
+    })
+    .catch(() => undefined)
+}
+
+async function bringToTop($: EngineInterface, id: string, from: string, waits: readonly number[]): Promise<boolean> {
+  for (const wait of waits) {
+    if (wait > 0) await $.clock.sleep(wait)
+    const moved = await $.ui
+      .scroll({ to: { requestId: id }, block: 'start' })
+      .catch((err: unknown) => ({ deny: `threw ${String(err).slice(0, 120)}` }))
+    logTop($, `${from} +${wait}ms ${id.slice(0, 8)}: ${moved.deny ?? 'moved'}`)
+    if (moved.deny === undefined) return true
+  }
+
+  return false
+}
+
+// A picture pasted into the prompt shows small above it, until it is sent or
+// taken out again: the draft is read every moment for "[Image #N]", and the
+// newest one named there is drawn from cells (scripts/thumb.ps1 makes them).
+const thumb = {
+  // The image on show, by its number; 0 for none.
+  number: 0,
+  // The number being made into cells, so it is made once.
+  making: 0,
+  columns: 0,
+  rows: 0,
+  cells: '',
+  // Shown, or folded to its one-line label: a click on the label toggles.
+  isOpen: true,
+  // The row the picture is drawn from, by the id it was placed under, and
+  // a count that makes each placing a new row.
+  row: '',
+  placings: 0,
+  isWatching: false,
+}
+
+/**
+ * Gives the picture a new row at the end of the conversation as it stands
+ * now. A placed row stays where it was placed, so the one from before is
+ * left behind (and draws nothing) as the conversation grows past it: the
+ * picture would be drawn up there, out of sight.
+ */
+async function placeThumb($: EngineInterface): Promise<void> {
+  thumb.placings += 1
+  const id = `pasted-${thumb.number}-${thumb.placings}`
+  thumb.row = id
+  await $.ui.place({ id }).catch(() => undefined)
+  $.ui.invalidate('ui.render')
+}
+
+async function watchDraft($: EngineInterface): Promise<void> {
+  const box = await $.prompt.read().catch(() => undefined)
+  if (box === undefined) return
+  const named = [...box.text.matchAll(/\[Image #(\d+)\]/g)]
+  const last = named[named.length - 1]
+  const number = last === undefined ? 0 : Number(last[1])
+  if (number === 0) {
+    if (thumb.number !== 0 || thumb.making !== 0) {
+      thumb.number = 0
+      thumb.making = 0
+      thumb.cells = ''
+      $.ui.invalidate('ui.render')
+    }
+
+    return
+  }
+  if (number === thumb.number || number === thumb.making) return
+  thumb.making = number
+  const ran = await $.process
+    .run(
+      [
+        'powershell.exe',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        `${$.plugin.root}/scripts/thumb.ps1`,
+        '-Number',
+        String(number),
+      ],
+      { timeoutMs: 20_000 },
+    )
+    .catch(() => undefined)
+  // Taken out of the prompt, or another pasted, while this one was made.
+  if (thumb.making !== number) return
+  thumb.making = 0
+  const found = /^(\d+) (\d+) (\S+)\s*$/.exec(ran?.stdout.trim() ?? '')
+  if (found === null) return
+  thumb.number = number
+  thumb.columns = Number(found[1])
+  thumb.rows = Number(found[2])
+  thumb.cells = found[3] ?? ''
+  // A picture just pasted shows; the person folds it away with a click.
+  thumb.isOpen = true
+  await placeThumb($)
+}
+
+const TABLE_ROW = /^\s*\|.*\|\s*$/m
+
+/** A text cut into its tables and what lies between them. */
+function chunksOf(text: string): { text: string; isTable: boolean }[] {
+  const chunks: { text: string; isTable: boolean }[] = []
+  let isFenced = false
+  for (const line of text.split(/\r?\n/)) {
+    if (FENCE.test(line)) isFenced = !isFenced
+    const isTable = !isFenced && /^\s*\|.*\|\s*$/.test(line)
+    const last = chunks[chunks.length - 1]
+    // A blank line belongs to whatever it follows.
+    if (last !== undefined && (last.isTable === isTable || (line.trim() === '' && !last.isTable))) last.text += `\n${line}`
+    else chunks.push({ text: line, isTable })
+  }
+
+  return chunks
+    .map(one => ({ ...one, text: one.text.replace(/^\s*\n/, '').replace(/\s+$/, '') }))
+    .filter(one => one.text !== '')
+}
+
+export const register: Register = on => {
+  on('session.start', ($, e, next) => {
+    if (e.isInteractive && e.surface === 'terminal' && !thumb.isWatching) {
+      try {
+        thumb.isWatching = true
+        $.clock.every(700, () => void watchDraft($).catch(() => undefined))
+      } catch {
+        // no clock: no picture above the prompt
+      }
+    }
+
+    return next(e)
+  })
+
+  // The pasted picture, small: drawn from a row of its own at the end of the
+  // conversation, over the rows above that row (covering what is there,
+  // moving nothing). The band above the prompt clips what is drawn outside
+  // it, so the picture cannot hang from the label there.
+  on('ui.render', { component: 'Placed' }, ($, e, next) => {
+    const isMine = e.props.plugin === 'app-look' && e.props.id === thumb.row
+    if (e.surface !== 'terminal' || !isMine || !thumb.isOpen || thumb.cells === '') return next(e)
+    const { Box, Raster } = $.ui.resolve(e)
+
+    return (
+      <Box height={1}>
+        <Box position="absolute" top={1 - thumb.rows} left={1}>
+          <Raster key="pasted" columns={thumb.columns} rows={thumb.rows} cells={thumb.cells} />
+        </Box>
+      </Box>
+    )
+  })
+
+  // Its one-line label, in the band above the prompt: a click on it folds
+  // the picture away or brings it back.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // What else draws in the band (another mod's rows) stays, under the label.
+    const rest = await next(e)
+    if (e.surface !== 'terminal' || e.props.hasSurvey || thumb.number === 0 || thumb.cells === '') return rest
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const toggle = (): void => {
+      thumb.isOpen = !thumb.isOpen
+      // Shown again, it comes up at the end of the conversation as it is now.
+      if (thumb.isOpen) void placeThumb($)
+      else $.ui.invalidate('ui.render')
+    }
+
+    return (
+      <Box flexDirection="column">
+        <Button key="pasted-toggle" plain onPress={toggle}>
+          {`[Image #${thumb.number}]`} <Text dimColor>{thumb.isOpen ? 'click to hide' : 'click to show'}</Text>
+        </Button>
+        {rest}
+      </Box>
+    )
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const isTyped = e.origin.kind === 'composer' && e.isMeta !== true && e.command === undefined
+    if (!isTyped) return next(e)
+    // The row is drawn after the prompt is taken; its drawing names it. The
+    // move is asked for from inside this hook: it answers the person's input.
+    const drawn = new Promise<string | undefined>(resolve => {
+      top.waiter = resolve
+    })
+    const taken = await next(e)
+    try {
+      const id = await Promise.race([drawn, $.clock.sleep(1500).then(() => undefined)])
+      top.waiter = undefined
+      if (id === undefined) logTop($, 'submit: the new row was not drawn in 1.5 s')
+      // In one move. A stop half-way up first (block 'center', then 'start')
+      // was tried for a gentler motion: the second move was answered as made
+      // and the row stayed in the middle.
+      else {
+        await bringToTop($, id, 'submit', [0, 120, 400])
+        // Again once the blank rows under it are laid out: only then is
+        // there room for it to reach the top.
+        await $.clock.sleep(140)
+        await bringToTop($, id, 'submit-again', [0])
+      }
+    } catch {
+      // the prompt goes on whatever becomes of the view
+    }
+
+    return taken
+  })
+
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) {
+      run.isTurnRunning = true
+      run.latest = undefined
+    }
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined) {
+      run.isTurnRunning = false
+      run.latest = undefined
+      space.endedAt = Date.now()
+      // The reply pushed the pasted picture's row up: it gets a new one.
+      if (thumb.number !== 0 && thumb.isOpen && thumb.cells !== '') void placeThumb($)
+    }
+
+    return done
+  })
+
+  // A call after a text makes that text a working note: it is drawn again, dim.
+  on('tool.call', ($, e, next) => {
+    try {
+      if (e.agentId === undefined && run.latest !== undefined && !run.notes.has(run.latest)) {
+        run.notes.add(run.latest)
+        run.latest = undefined
+        $.ui.invalidate('ui.render')
+      }
+    } catch {
+      // the call goes on whatever becomes of the drawing
+    }
+
+    return next(e)
+  })
+
+  // What the person typed: a bubble on the right.
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    const node = await (async () => {
+      if (e.surface !== 'terminal' || e.props.isExpanded || e.props.origin.kind !== 'composer') return next(e)
+      const text = e.props.text.replace(/\s+$/, '')
+      if (e.requestId !== undefined && !top.logged.has(e.requestId)) {
+        top.logged.add(e.requestId)
+        // A row just typed is drawn under a placeholder first, which nothing
+        // can be scrolled to: the id it is drawn under next is the one.
+        if (!e.requestId.startsWith('placeholder') && top.waiter !== undefined) {
+          anchorAt(`${e.component}:${e.requestId}`)
+          top.waiter(e.requestId)
+        }
+        logTop($, `drawn ${e.requestId.slice(0, 8)} fullscreen=${String(e.viewport?.isFullscreen)} rows=${String(e.viewport?.rows)}`)
+      }
+      if (text === '') return next(e)
+      const { Box, Text } = $.ui.resolve(e)
+      const all = text.split(/\r?\n/)
+      const shown = all.slice(0, BUBBLE_MAX_LINES)
+      const hidden = all.length - shown.length
+      const columns = e.viewport?.columns
+      if (columns === undefined) {
+        return (
+          <Box marginTop={1}>
+            <Box backgroundColor={BUBBLE} paddingX={2} flexDirection="column">
+              <Text>{shown.join('\n')}</Text>
+              {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
+            </Box>
+          </Box>
+        )
+      }
+      const room = Math.max(20, Math.floor((columns - 6) * BUBBLE_SHARE))
+      const longest = Math.max(...shown.map(widthOf), hidden > 0 ? 28 : 0)
+      const rule = <Text dimColor>{'─'.repeat(Math.max(1, columns - 2))}</Text>
+
+      // A filled, rounded rectangle with no outline, the text padded inside it.
+      // A terminal fills whole cells, so the shape is drawn with part-filled
+      // glyphs in the bubble's color: a half-height strip above and below the
+      // text, a third of a row high (Symbols for Legacy Computing, which
+      // Windows Terminal draws itself), ending at each corner in a wedge that
+      // slopes from nothing to the strip's height over one cell: about 45
+      // degrees. Quarter blocks at the corners, tried first, read as notches.
+      const width = Math.min(longest, room) + 6
+
+      return (
+        <Box marginTop={1} width={columns - 1} flexDirection="column">
+          {rule}
+          <Box justifyContent="flex-end">
+            <Box flexDirection="column" width={width}>
+              <Text color={BUBBLE}>{`\u{1FB48}${'\u{1FB2D}'.repeat(width - 2)}\u{1FB3D}`}</Text>
+              <Box backgroundColor={BUBBLE} paddingX={3} flexDirection="column" width={width}>
+                <Text>{shown.join('\n')}</Text>
+                {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
+              </Box>
+              <Text color={BUBBLE}>{`\u{1FB63}${'\u{1FB02}'.repeat(width - 2)}\u{1FB58}`}</Text>
+            </Box>
+          </Box>
+        </Box>
+      )
+    })()
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 4 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+
+  // A reply: clean text at a reading width, no bullet.
+  on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    const node = await (async () => {
+      if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
+      const { Box, Markdown, Text } = $.ui.resolve(e)
+      const columns = e.viewport?.columns
+      const width = columns === undefined ? undefined : Math.min(columns - 1, READING_COLUMNS)
+      const parts = partsOf(e.props.text)
+      // The room a table gets, and with one in it the whole reply's box.
+      const wide = columns === undefined ? undefined : columns - 2
+      const outer = TABLE_ROW.test(e.props.text) ? wide : width
+      const id = e.requestId
+      if (id !== undefined && !run.seen.has(id)) {
+        run.seen.add(id)
+        if (run.isTurnRunning) run.latest = id
+      }
+      if (id !== undefined && run.notes.has(id)) {
+        return (
+          <Box marginTop={1} paddingLeft={1} flexDirection="column" width={outer}>
+            <Markdown text={e.props.text} dimColor />
+          </Box>
+        )
+      }
+
+      return (
+        <Box marginTop={1} paddingLeft={1} flexDirection="column" width={outer}>
+          {parts.map((part, at) =>
+            part.kind === 'text' ? (
+              <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
+                {chunksOf(part.text).map((chunk, nth) => (
+                  // A table is laid out for the whole width of the pane: held
+                  // to the reading width, its rows break in two.
+                  <Box marginTop={nth > 0 ? 1 : 0} flexDirection="column" width={chunk.isTable ? wide : width}>
+                    <Markdown text={chunk.text} />
+                  </Box>
+                ))}
+              </Box>
+            ) : (
+              <Box marginTop={at > 0 ? 1 : 0} flexDirection="column">
+                {part.items.map((item, nth) => {
+                  const indent = item.level * MARK_COLUMNS
+                  const room = width === undefined ? undefined : Math.max(12, width - 1 - indent - MARK_COLUMNS)
+                  const mark = item.mark !== '' ? item.mark : item.level === 0 ? '•' : '◦'
+
+                  return (
+                    <Box marginTop={nth > 0 && part.isRoomy && item.level === 0 ? 1 : 0} paddingLeft={indent}>
+                      <Box width={MARK_COLUMNS} flexShrink={0}>
+                        <Text>{mark}</Text>
+                      </Box>
+                      <Box flexDirection="column" flexGrow={1} flexShrink={1} width={room}>
+                        <Markdown text={item.text} />
+                      </Box>
+                    </Box>
+                  )
+                })}
+              </Box>
+            ),
+          )}
+        </Box>
+      )
+    })()
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 1 + rowsOf(e.props.text, Math.min((e.viewport?.columns ?? 80) - 2, READING_COLUMNS))) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+
+  // A tool call: a mark, a verb, what it worked on.
+  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
+    const node = await (async () => {
+      if (e.surface !== 'terminal' || e.props.isExpanded === true || !isQuiet(e.props.tool)) return next(e)
+      const { Box, Text } = $.ui.resolve(e)
+      const row = rowOf(e.props.tool, e.props.input)
+      const isBad = e.props.isErrored || e.props.isInterrupted
+      let mark = '✓'
+      let color = 'success'
+      if (e.props.isRunning) {
+        mark = '●'
+        color = 'warning'
+      } else if (isBad) {
+        mark = '✗'
+        color = 'error'
+      }
+      const verb = e.props.isRunning ? row.doing : row.done
+      const end = e.props.isInterrupted ? ' (stopped)' : e.props.isErrored ? ' (failed)' : ''
+
+      return (
+        <Box paddingLeft={1}>
+          <Text wrap="truncate-end">
+            <Text color={color}>{mark}</Text>
+            <Text dimColor={!e.props.isRunning}>{` ${verb} `}</Text>
+            <Text bold={e.props.isRunning}>{row.what}</Text>
+            <Text color="error">{end}</Text>
+          </Text>
+        </Box>
+      )
+    })()
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 1) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+
+  // Its result: folded away for a call that only looked something up, the
+  // last lines for a shell command, the engine's own (a diff, an error) otherwise.
+  on('ui.render', { component: 'ToolResult' }, async ($, e, next) => {
+    const node = await (async () => {
+      if (e.surface !== 'terminal' || e.props.isExpanded === true || e.props.isErrored) return next(e)
+      const { Box, Text } = $.ui.resolve(e)
+      if (FOLDED.has(e.props.tool) || e.props.tool.startsWith('mcp__')) return <Box display="none" />
+      if (!SHELLS.has(e.props.tool)) return next(e)
+      const { lines, hidden } = tailOf(e.props.output)
+      if (lines.length === 0) return <Box display="none" />
+
+      return (
+        <Box paddingLeft={3} flexDirection="column">
+          {hidden > 0 && <Text dimColor>{`... ${hidden} lines above (ctrl+o)`}</Text>}
+          {lines.map(line => (
+            <Text dimColor wrap="truncate-end">
+              {line}
+            </Text>
+          ))}
+        </Box>
+      )
+    })()
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, e.props.isErrored ? 3 : FOLDED.has(e.props.tool) || e.props.tool.startsWith('mcp__') ? 0 : SHELLS.has(e.props.tool) ? Math.min(OUTPUT_LINES + 1, tailOf(e.props.output).lines.length + 1) : 4) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+
+  // A run of calls folded into one count line: the engine's own drawing.
+  on('ui.render', { component: 'ToolGroup' }, async ($, e, next) => {
+    const node = await next(e)
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 2) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+
+  // The line that closes a turn: "Worked for 3s".
+  on('ui.render', { component: 'TurnDuration' }, async ($, e, next) => {
+    const node = await (async () => {
+      if (e.surface !== 'terminal') return next(e)
+
+      return next({ ...e, props: { ...e.props, word: 'Worked' } })
+    })()
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 2) : 0
+    if (rows === 0) return node
+    const { Box } = $.ui.resolve(e)
+
+    return (
+      <Box flexDirection="column">
+        {node}
+        <Box height={rows} />
+      </Box>
+    )
+  })
+}

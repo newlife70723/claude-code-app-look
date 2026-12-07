@@ -1,0 +1,5 @@
+{
+  "name": "claude-code-app-look",
+  "owner": { "name": "newlife70723" },
+  "plugins": [{ "name": "app-look", "source": "./" }]
+}
