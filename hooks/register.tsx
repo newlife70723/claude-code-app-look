@@ -488,8 +488,10 @@ function chunksOf(text: string): { text: string; isTable: boolean }[] {
 //   - an executor's report (by its agent id), or a message an agent named
 //     like a task sent.
 // A tag line may carry the exchange's number, "── [<id>] #41 ──"; a reply
-// part about no task, "── #41 ──". With marks, such a tag line is a link: a
-// click puts "[<id>][41] " ("[41] " without a task) in front of the prompt.
+// part about no task, "── #41 ──". With marks, such a tag line is a plain
+// button, drawn exactly as written (no URL, so nothing for a terminal without
+// hyperlinks to spell out): a click puts "[<id>][41] " ("[41] " without a
+// task) in front of the prompt.
 // No marks (dispatch not installed, any other session): drawn as before.
 
 const MARKS = { plugin: 'dispatch', key: 'marks' } as const
@@ -499,8 +501,6 @@ const NUMBER_LINE = /^\s*[─━]{2,}\s*#(\d+)\s*[─━]*\s*$/
 const LEADING_TAG = /^\s*\[([^\]\s]+)\]/
 /** A reference already in front of the draft: "[<id>]", "[<id>][41]" or "[41]". */
 const LEADING_REF = /^\[[^\]\s]+\](?:\[\d+\])?\s*/
-/** Where a tag line's link points: never opened by a plain click (the mod answers it); reserved, so never a real site. */
-const REF_SITE = 'https://ref.invalid/'
 const EDGE_ROWS_MAX = 400
 
 /** The marks dispatch keeps, if it does; reading them while drawing redraws the row when they change. */
@@ -541,18 +541,6 @@ export function taskPartsOf(text: string, inherited: string | undefined): { key:
 /** What a click on a tag line puts in front of the prompt: "[<id>][41] ", or "[41] " for no task. */
 export function refText(ref: Ref): string {
   return ref.id === undefined ? `[${ref.number}] ` : `[${ref.id}][${ref.number}] `
-}
-
-/** A tag line drawn as markdown whose label is a link: "── [<id>] #41 ──" stays as it reads. */
-export function refLine(line: string, ref: Ref): { text: string; href: string } {
-  const href = `${REF_SITE}${encodeURIComponent(ref.id ?? '-')}/${ref.number}`
-  const label = ref.id === undefined ? `#${ref.number}` : `\\[${ref.id}\\] #${ref.number}`
-  const at = line.indexOf(ref.id === undefined ? `#${ref.number}` : `[${ref.id}]`)
-  const end = line.indexOf(`#${ref.number}`, at) + ref.number.length + 1
-  const before = line.slice(0, at).trim()
-  const after = line.slice(end).trim()
-
-  return { text: [before, `[${label}](${href})`, after].filter(one => one !== '').join(' '), href }
 }
 
 /** Puts the reference in front of the draft (in place of one already there), the rest kept. */
@@ -866,7 +854,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
-      const { Box, Markdown } = $.ui.resolve(e)
+      const { Box, Button, Markdown } = $.ui.resolve(e)
       const id = e.requestId
       if (id !== undefined && !run.seen.has(id)) {
         run.seen.add(id)
@@ -908,13 +896,14 @@ export const register: Register = on => {
         if (part.ref === undefined) return body(part.text, less, marginTop)
         const ref = part.ref
         const [first = '', ...others] = part.text.split('\n')
-        const line = refLine(first, ref)
         const rest = others.join('\n').replace(/^\s*\n/, '')
 
         return (
           <Box marginTop={marginTop} flexDirection="column">
             <Box paddingLeft={1}>
-              <Markdown key={`ref-${at}-${ref.number}`} text={line.text} pressableLinks={[line.href]} onLinkPress={() => void fillRef($, ref).catch(() => undefined)} />
+              <Button key={`ref-${at}-${ref.number}`} plain onPress={() => void fillRef($, ref).catch(() => undefined)}>
+                {first.trim()}
+              </Button>
             </Box>
             {rest.trim() === '' ? null : body(rest, less, 0)}
           </Box>

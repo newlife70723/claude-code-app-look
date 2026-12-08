@@ -298,7 +298,7 @@ test('without task marks (no dispatch, or not its manager session) a tagged repl
   await reply.unmount()
 })
 
-test('with task marks, a numbered tag line is a link: a click puts "[<id>][n] " in front of the draft', async ($, on) => {
+test('with task marks, a numbered tag line is a plain button drawn as written, no URL: a click puts "[<id>][n] " in front of the draft', async ($, on) => {
   marks(on, MARKS)
   let draft = '[TASK-B] old words'
   const fills: string[] = []
@@ -321,19 +321,20 @@ test('with task marks, a numbered tag line is a link: a click puts "[<id>][n] " 
   // The edges are as before: A, then B; the "#40" part has none.
   expect(await edgeTexts(reply)).toEqual(['● #e0af4f', '┃ #7aa2f7', '● #4ec98a', '┃ #f7768e'])
   const texts = (await reply.findAll({ type: 'Markdown' })).map(one => one.props.text)
-  expect(texts).toEqual([
-    '── [#40](https://ref.invalid/-/40) ──',
-    'Nothing about a task.',
-    '── [\\[TASK-A\\] #41](https://ref.invalid/TASK-A/41) ──',
-    'About A.',
-    '── [task-b] ──\nAbout B.',
-  ])
-  // A click on A's link: the old reference is replaced, the words kept.
-  await $.ui.press({ plugin: 'app-look', key: 'ref-1-41', requestId: 'r1', link: { href: 'https://ref.invalid/TASK-A/41' } })
+  expect(texts).toEqual(['Nothing about a task.', 'About A.', '── [task-b] ──\nAbout B.'])
+  // The numbered tag lines: buttons, their text as written, no URL anywhere.
+  expect(await reply.find({ type: 'Button', key: 'ref-0-40' })).toBeDefined()
+  expect(await reply.find({ type: 'Button', key: 'ref-1-41' })).toBeDefined()
+  expect(await reply.findAll({ type: 'Button' })).toHaveLength(2)
+  expect(await reply.find({ text: '── #40 ──' })).toBeDefined()
+  expect(await reply.find({ text: '── [TASK-A] #41 ──' })).toBeDefined()
+  expect(await reply.findAll({ text: /ref\.invalid|https?:/ })).toHaveLength(0)
+  // A click on A's line: the old reference is replaced, the words kept.
+  await reply.press({ key: 'ref-1-41' })
   for (let turn = 0; turn < 50; turn++) await Promise.resolve()
   expect(fills).toEqual(['[TASK-A][41] old words'])
   // The no-task line: "[40] ".
-  await $.ui.press({ plugin: 'app-look', key: 'ref-0-40', requestId: 'r1', link: { href: 'https://ref.invalid/-/40' } })
+  await reply.press({ key: 'ref-0-40' })
   for (let turn = 0; turn < 50; turn++) await Promise.resolve()
   expect(fills).toEqual(['[TASK-A][41] old words', '[40] old words'])
   await reply.unmount()
