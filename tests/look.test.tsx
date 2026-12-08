@@ -326,8 +326,9 @@ test('with task marks, a numbered tag line is a plain button drawn as written, n
   expect(await reply.find({ type: 'Button', key: 'ref-0-40' })).toBeDefined()
   expect(await reply.find({ type: 'Button', key: 'ref-1-41' })).toBeDefined()
   expect(await reply.findAll({ type: 'Button' })).toHaveLength(2)
-  expect(await reply.find({ text: '── #40 ──' })).toBeDefined()
-  expect(await reply.find({ text: '── [TASK-A] #41 ──' })).toBeDefined()
+  // Drawn as written, in the theme's blue (suggestion), as the link was.
+  expect((await reply.find({ type: 'Text', text: '── #40 ──' }))?.props.color).toBe('suggestion')
+  expect((await reply.find({ type: 'Text', text: '── [TASK-A] #41 ──' }))?.props.color).toBe('suggestion')
   expect(await reply.findAll({ text: /ref\.invalid|https?:/ })).toHaveLength(0)
   // A click on A's line: the old reference is replaced, the words kept.
   await reply.press({ key: 'ref-1-41' })

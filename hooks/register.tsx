@@ -495,6 +495,8 @@ function chunksOf(text: string): { text: string; isTable: boolean }[] {
 // No marks (dispatch not installed, any other session): drawn as before.
 
 const MARKS = { plugin: 'dispatch', key: 'marks' } as const
+/** A tag line's colour: the theme's blue for things to act on (no theme key is named for links), so it follows the person's theme. */
+const REF_COLOR = 'suggestion'
 const TAG_LINE = /^\s*[─━]{2,}\s*\[([^\]\s]+)\]/
 const TAG_NUMBER = /^\s*[─━]{2,}\s*\[[^\]\s]+\]\s*#(\d+)\b/
 const NUMBER_LINE = /^\s*[─━]{2,}\s*#(\d+)\s*[─━]*\s*$/
@@ -854,7 +856,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
-      const { Box, Button, Markdown } = $.ui.resolve(e)
+      const { Box, Button, Markdown, Text } = $.ui.resolve(e)
       const id = e.requestId
       if (id !== undefined && !run.seen.has(id)) {
         run.seen.add(id)
@@ -901,8 +903,8 @@ export const register: Register = on => {
         return (
           <Box marginTop={marginTop} flexDirection="column">
             <Box paddingLeft={1}>
-              <Button key={`ref-${at}-${ref.number}`} plain onPress={() => void fillRef($, ref).catch(() => undefined)}>
-                {first.trim()}
+              <Button key={`ref-${at}-${ref.number}`} plain label={first.trim()} onPress={() => void fillRef($, ref).catch(() => undefined)}>
+                <Text color={REF_COLOR}>{first.trim()}</Text>
               </Button>
             </Box>
             {rest.trim() === '' ? null : body(rest, less, 0)}
