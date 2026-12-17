@@ -138,7 +138,7 @@ test('a table in a reply gets the whole width of the pane, the text around it th
   await reply.unmount()
 })
 
-test('the blank rows under the newest row stay the same while a row at the top scrolls in and out of view (no shaking)', async ($, on) => {
+test('blank rows under a short reply keep the message at the top; once a row of the turn is out of view (the reply reaches past the window) there are none until the next message, and they do not come back when it scrolls in again (no shaking)', async ($, on) => {
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
 
@@ -187,11 +187,30 @@ test('the blank rows under the newest row stay the same while a row at the top s
   // Drawn again (now with its blank rows): the number it settles on.
   const settledBlank = await drawReply()
   expect(typeof settledBlank).toBe('number')
-  // The tool row scrolls out of view (onScreen null), then back: the blank rows do not change.
+  // A short reply: blank rows under it, so the message stays at the top.
+  expect(settledBlank).toBeGreaterThan(0)
+  // A row of the turn goes out of view (onScreen null): the reply reaches past the window, no blank rows.
   await drawTool(null)
-  expect(await drawReply()).toBe(settledBlank)
+  expect((await drawReply()) ?? 0).toBe(0)
+  // Back in view: still none for this turn (latched: the view never shakes).
   await drawTool({ first: 2, last: 2, of: 3 })
-  expect(await drawReply()).toBe(settledBlank)
+  expect((await drawReply()) ?? 0).toBe(0)
+  // The next message: blank rows again under its short reply.
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  const again = $.prompt.submit({ text: 'again', origin: { kind: 'composer' }, wait: false } as never)
+  for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+  const bubble2 = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'UserMessage', requestId: 'u2', viewport, props: { text: 'again', origin: { kind: 'composer' }, isExpanded: false } as never })
+  await again
+  await bubble2.unmount()
+  const reply2 = async (): Promise<number | undefined> => {
+    const row = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'AssistantMessage', requestId: 'a2', viewport, props: { text: 'Done again.', isFirstOfReply: true } })
+    const blank = await blankOf(row)
+    await row.unmount()
+
+    return blank
+  }
+  await reply2()
+  expect(await reply2()).toBeGreaterThan(0)
 })
 
 // What the dispatch mod gives in a manager session: two made-up tasks.

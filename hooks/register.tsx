@@ -247,6 +247,10 @@ const space = {
   filled: new Map<string, number>(),
   // Rows of earlier turns: never given space.
   old: new Set<string>(),
+  // A row of this turn was drawn out of view: the reply already reaches past the window, so no
+  // blank rows until the next message (a row's height out of view is only a guess, and a
+  // low guess left a block of blank rows under a long reply).
+  isOverflowed: false,
   endedAt: 0,
   isDue: false,
 }
@@ -315,7 +319,14 @@ function spaceUnder($: EngineInterface, e: Spaced, estimate: number): number {
   }
   const onScreen = e.props.onScreen
   space.heights.set(key, heightOf(space.filled.get(key) ?? 0, onScreen === null ? null : onScreen?.of, space.heights.get(key), estimate))
+  // Out of view: the turn's rows no longer fit the window; latched for the turn, so the rows never come and go (no shaking).
+  if (onScreen === null) space.isOverflowed = true
   if (space.order[space.order.length - 1] !== key) {
+    space.filled.set(key, 0)
+
+    return 0
+  }
+  if (space.isOverflowed) {
     space.filled.set(key, 0)
 
     return 0
@@ -338,6 +349,7 @@ function anchorAt(key: string): void {
   space.order = [key]
   space.heights.clear()
   space.filled.clear()
+  space.isOverflowed = false
 }
 
 /** About how many rows a text takes at a width. */
