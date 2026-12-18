@@ -1,5 +1,6 @@
 import type { EngineInterface, Register, RenderComponent, RenderElement, ResolveInput } from 'claude-code'
 import type { TaskMark, TaskMarks } from '../types'
+import { drawRich, isRichOn, rich, RICH_STORE } from './rich'
 
 // The terminal's conversation, laid out the way the Claude Code app lays it:
 //   - what the person typed is a bubble on the right;
@@ -214,6 +215,8 @@ const run = {
   latest: undefined as string | undefined,
   seen: new Set<string>(),
   notes: new Set<string>(),
+  // Replies already told in the log (one line each, the first time they are drawn).
+  logged: new Set<string>(),
 }
 
 // A new message of the person's goes to the top of the window, as in the app,
@@ -226,6 +229,8 @@ const run = {
 const top = {
   logged: new Set<string>(),
   writes: Promise.resolve() as Promise<unknown>,
+  // Log lines whose write took too long (told with the next line written).
+  lateWrites: 0,
   // Told the id of the next message row drawn for the first time.
   waiter: undefined as ((id: string) => void) | undefined,
 }
@@ -360,6 +365,14 @@ function rowsOf(text: string, width: number): number {
   return rows
 }
 
+/** What a wait for the engine gives where it took longer than allowed. */
+const LATE: unique symbol = Symbol('late')
+
+/** The engine's answer, or LATE once `ms` have passed: a drawing never hangs on one call. */
+async function within<T>($: EngineInterface, call: Promise<T>, ms: number): Promise<T | typeof LATE> {
+  return Promise.race([call, $.clock.sleep(ms).then((): typeof LATE => LATE)])
+}
+
 /** The log's file: under the Windows profile where there is one, else under HOME. */
 async function logPath($: EngineInterface): Promise<string | undefined> {
   const profile = await $.env.get('USERPROFILE')
@@ -372,11 +385,21 @@ async function logPath($: EngineInterface): Promise<string | undefined> {
 function logTop($: EngineInterface, line: string): void {
   top.writes = top.writes
     .then(async () => {
-      const path = await logPath($)
-      if (path === undefined) return
-      const had = await $.fs.read(path).catch(() => '')
-      const now = await $.clock.now()
-      await $.fs.write(path, `${had.slice(-12_000)}${new Date(now).toISOString().slice(11, 23)} ${line.slice(0, 240)}\n`)
+      // One line's write may take 2 s at most: a write that hangs no longer holds every later line back.
+      const done = await within(
+        $,
+        (async () => {
+          const path = await logPath($)
+          if (path === undefined) return
+          const had = await $.fs.read(path).catch(() => '')
+          const now = await $.clock.now()
+          const late = top.lateWrites > 0 ? ` (${top.lateWrites} earlier log lines took too long and were dropped)` : ''
+          top.lateWrites = 0
+          await $.fs.write(path, `${had.slice(-12_000)}${new Date(now).toISOString().slice(11, 23)} ${line.slice(0, 240)}${late}\n`)
+        })(),
+        2000,
+      )
+      if (done === LATE) top.lateWrites += 1
     })
     .catch(() => undefined)
 }
@@ -713,7 +736,21 @@ export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: 
 
 export const register: Register = on => {
 
-  on('session.start', ($, e, next) => {
+  // /app-look rich on|off: rich replies (hooks/rich.tsx) or app-look's plain drawing; kept in the store.
+  on('command.run', { command: 'app-look' }, async ($, e) => {
+    const word = /^rich\s+(on|off)$/i.exec(String(e.args ?? '').trim())?.[1]?.toLowerCase()
+    if (word === undefined) return { text: `app-look: rich replies are ${(await isRichOn($)) ? 'on' : 'off'}. /app-look rich off draws them plain; /app-look rich on draws them rich.` }
+    rich.isOn = word === 'on'
+    rich.isRead = true
+    await $.store.set(RICH_STORE, rich.isOn).catch(() => undefined)
+    $.ui.invalidate('ui.render')
+
+    return { text: `app-look: rich replies ${word}.` }
+  })
+
+  on('session.start', async ($, e, next) => {
+    await $.command.register({ name: 'app-look', description: 'app-look: /app-look rich off draws replies plain (Markdown at the reading width); /app-look rich on draws them rich again' }).catch(() => undefined)
+    await isRichOn($)
     if (e.isInteractive && e.surface === 'terminal' && !thumb.isWatching) {
       try {
         thumb.isWatching = true
@@ -919,12 +956,20 @@ export const register: Register = on => {
       if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
       const { Box, Button, Markdown, Text } = $.ui.resolve(e)
       const id = e.requestId
+      // Each reply told once in the log: drawn by this mod, so a missing look can be told from a mod that is not drawing.
+      if (id !== undefined && !run.logged.has(id)) {
+        run.logged.add(id)
+        logTop($, `reply ${id.slice(0, 8)} drawn: turn ${run.isTurnRunning ? 'running' : 'idle'}, note ${run.notes.has(id) ? 'yes' : 'no'}, columns ${String(e.viewport?.columns)}`)
+      }
       if (id !== undefined && !run.seen.has(id)) {
         run.seen.add(id)
         if (run.isTurnRunning) run.latest = id
       }
+      // Rich replies (/app-look rich on|off): each part's text drawn block by block (hooks/rich.tsx); the marks read below.
+      const isRich = await isRichOn($)
+      let marksNow: TaskMarks | undefined
       // The reply's text drawn at the reading width, `less` columns narrower (an edge takes two).
-      const body = (text: string, less: number, marginTop: number): RenderElement => {
+      const body = (text: string, less: number, marginTop: number, press?: { key: string; label: string; onPress: () => void }): RenderElement => {
         const columns = e.viewport?.columns === undefined ? undefined : e.viewport.columns - less
         const width = columns === undefined ? undefined : Math.min(columns - 1, READING_COLUMNS)
         const parts = partsOf(text)
@@ -938,11 +983,13 @@ export const register: Register = on => {
             </Box>
           )
         }
+        if (isRich) return drawRich($, e, text, marksNow, (e.viewport?.columns ?? 100) - less, marginTop > 0 && e.props.isFirstOfReply, press)
 
         return drawnAt($, e, parts, width, wide, outer, marginTop)
       }
       // A block that belongs to tasks (dispatch's marks): each part with its task's edge.
       const marks = await marksOf($)
+      marksNow = marks
       if (marks === undefined) return body(e.props.text, 0, 1)
       if (id !== undefined && !edges.seen.has(id)) {
         edges.seen.add(id)
@@ -958,6 +1005,12 @@ export const register: Register = on => {
       const partBody = (part: (typeof parts)[number], at: number, less: number, marginTop: number): RenderElement => {
         if (part.ref === undefined) return body(part.text, less, marginTop)
         const ref = part.ref
+        // Rich: the tag line is the chip, and the chip is the button.
+        if (isRich && !(e.requestId !== undefined && run.notes.has(e.requestId))) {
+          const tagLine = (part.text.split('\n')[0] ?? '').trim()
+
+          return body(part.text, less, marginTop, { key: `ref-${at}-${ref.number}`, label: tagLine, onPress: () => void fillRef($, ref).catch(() => undefined) })
+        }
         const [first = '', ...others] = part.text.split('\n')
         const rest = others.join('\n').replace(/^\s*\n/, '')
 
@@ -988,7 +1041,12 @@ export const register: Register = on => {
           })}
         </Box>
       )
-    })()
+    })().catch(async (error: unknown) => {
+      // A fault in the drawing: the engine's own row, and the fault in the log.
+      logTop($, `reply ${(e.requestId ?? '').slice(0, 8)} failed: ${String(error)}`)
+
+      return next(e)
+    })
     const rows = e.surface === 'terminal' ? spaceUnder($, e, 1 + rowsOf(e.props.text, Math.min((e.viewport?.columns ?? 80) - 2, READING_COLUMNS))) : 0
     if (rows === 0) return node
     const { Box } = $.ui.resolve(e)

@@ -80,6 +80,8 @@ test('what the person typed is drawn by the mod, and in full under ctrl+o by the
 })
 
 test('a list in a reply is laid out as entries: a mark, then the text beside it', async ($, on) => {
+  // app-look's plain drawing (rich replies off): what this test is about.
+  richOff(on)
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
 
@@ -118,6 +120,8 @@ test('a list in a reply is laid out as entries: a mark, then the text beside it'
 })
 
 test('a table in a reply gets the whole width of the pane, the text around it the reading width', async ($, on) => {
+  // app-look's plain drawing (rich replies off): what this test is about.
+  richOff(on)
   on('ui.render', ($, e) => {
     const { Text } = $.ui.resolve(e)
 
@@ -214,6 +218,11 @@ test('blank rows under a short reply keep the message at the top; once a row of 
 })
 
 // What the dispatch mod gives in a manager session: two made-up tasks.
+/** Rich replies switched off (/app-look rich off), as the store keeps it. */
+function richOff(on: Parameters<TestBody>[1]): void {
+  on('store.get', (_, e) => ({ value: e.key === 'rich-on' ? false : undefined }))
+}
+
 const MARKS = {
   tasks: {
     'task-a': { id: 'TASK-A', colour: '#7aa2f7', light: '#e0af4f', status: 'needs you' },
@@ -238,6 +247,8 @@ const edgeTexts = async (row: { findAll: (q: { type: string }) => Promise<readon
     .map(one => `${(one.text ?? '').slice(0, 1)} ${String(one.props.color)}`)
 
 test('with task marks, a reply is cut at its tag lines: each part gets its task edge, the light on the tag', async ($, on) => {
+  // app-look's plain drawing (rich replies off): what this test is about.
+  richOff(on)
   marks(on, MARKS)
   const text = ['Before any tag.', '', '── [TASK-A] ──', 'About A.', '', 'Still A.', '', '── [task-b] ──', 'About B.'].join('\n')
   const reply = await $.ui.mount({
@@ -303,6 +314,8 @@ test('with task marks, a "[<id>]" message and an executor report get the task ed
 })
 
 test('without task marks (no dispatch, or not its manager session) a tagged reply is drawn as before', async ($, on) => {
+  // app-look's plain drawing (rich replies off): what this test is about.
+  richOff(on)
   marks(on, undefined)
   const reply = await $.ui.mount({
     plugin: 'app-look',
@@ -318,6 +331,8 @@ test('without task marks (no dispatch, or not its manager session) a tagged repl
 })
 
 test('with task marks, a numbered tag line is a plain button drawn as written, no URL: a click puts "[<id>][n] " in front of the draft', async ($, on) => {
+  // app-look's plain drawing (rich replies off): what this test is about.
+  richOff(on)
   marks(on, MARKS)
   let draft = '[TASK-B] old words'
   const fills: string[] = []
