@@ -12,7 +12,9 @@ import { drawRich, drawTyped, extraRowsOf, isRichOn, RICH, rich, RICH_STORE, typ
 // ctrl+o still shows everything in full: every hook here passes when the row
 // is drawn expanded.
 
-const BUBBLE = '#343b4a'
+/** The ground under what the person typed, and the cell that closes it at the right, in dispatch's blue. */
+const BUBBLE = '#262d3b'
+const BUBBLE_EDGE = '#7aa2f7'
 const READING_COLUMNS = 104
 const BUBBLE_SHARE = 0.72
 const BUBBLE_MAX_LINES = 14
@@ -867,7 +869,9 @@ export const register: Register = on => {
   // What the person typed: a bubble on the right.
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     // The rows the bubble takes, once it is laid out below; else an estimate.
-    let tall = 4 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)
+    let tall = 5 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)
+    // The task it belongs to (dispatch's marks), if any: its edge, and its tag as a chip.
+    const mark = e.surface === 'terminal' ? userMarkOf(await marksOf($), e.props) : undefined
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isExpanded || e.props.origin.kind !== 'composer') return next(e)
       const text = e.props.text.replace(/\s+$/, '')
@@ -888,49 +892,52 @@ export const register: Register = on => {
       const hidden = all.length - shown.length
       // The Markdown in it drawn as a reply's is, line by line (hooks/rich.tsx); /app-look rich off: as typed.
       const typed = (await isRichOn($)) ? typedRowsOf(all).slice(0, BUBBLE_MAX_LINES) : undefined
-      const body = (width: number | undefined): RenderElement => (typed === undefined ? <Text color={RICH.INK}>{shown.join('\n')}</Text> : drawTyped($, e, typed, width))
+      const body = (width: number | undefined): RenderElement => (typed === undefined ? <Text color={RICH.INK}>{shown.join('\n')}</Text> : drawTyped($, e, typed, width, { link: BUBBLE_EDGE, ...(mark === undefined ? {} : { tag: mark.colour }) }))
       const columns = e.viewport?.columns
       if (columns === undefined) {
         return (
-          <Box marginTop={1}>
-            <Box backgroundColor={BUBBLE} paddingX={2} flexDirection="column">
+          <Box marginTop={1} flexDirection="row">
+            <Box backgroundColor={BUBBLE} paddingX={2} paddingY={1} flexDirection="column">
               {body(undefined)}
-              {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
+              {hidden > 0 && <Text color={RICH.MUTED}>{`... ${hidden} more lines (ctrl+o)`}</Text>}
             </Box>
+            <Box backgroundColor={BUBBLE_EDGE} width={1} />
           </Box>
         )
       }
       const room = Math.max(20, Math.floor((columns - 6) * BUBBLE_SHARE))
       const longest = Math.max(...(typed?.map(typedTextOf) ?? shown).map(widthOf), hidden > 0 ? 28 : 0)
-      const rule = <Text dimColor>{'─'.repeat(Math.max(1, columns - 2))}</Text>
+      // Under a task's edge, which takes two cells at the left, two fewer: every message ends in the same column.
+      const wide = Math.max(1, columns - 2 - (mark === undefined ? 0 : 2))
+      const rule = <Text dimColor>{'─'.repeat(wide)}</Text>
 
-      // A filled rectangle with no outline, the text padded inside it, closed
-      // with a whole row of its own ground above and below: the same in every
-      // terminal. Part-filled glyphs for its edges need a font that has them
-      // (Apple Terminal drew the rounded corners as "?" boxes), and a half
-      // block does not always meet the ground of the row beside it.
+      // A block of quiet ground: a row of it above and below the text, two
+      // cells on each side, closed at the right by a cell of dispatch's blue,
+      // as tall as the block, that ends where the rule does. Grounds only, no
+      // part-filled glyphs: the same in every terminal and font.
       const inner = Math.min(longest, room)
-      const width = inner + 6
-      // The blank row above, the rule, the rows that close the bubble, and its lines as they wrap.
-      tall = 4 + (hidden > 0 ? 1 : 0)
+      const width = inner + 5
+      // The blank row above, the rule, the blank row under it, the two rows of ground, and its lines as they wrap.
+      tall = 5 + (hidden > 0 ? 1 : 0)
       for (const row of typed ?? []) tall += typedHeightOf(row, inner)
       if (typed === undefined) for (const line of shown) tall += wrappedRows(line, inner)
 
       return (
-        <Box marginTop={1} width={columns - 1} flexDirection="column">
+        <Box marginTop={1} width={wide} flexDirection="column">
           {rule}
-          <Box justifyContent="flex-end">
-            <Box backgroundColor={BUBBLE} paddingX={3} paddingY={1} flexDirection="column" width={width}>
-              {body(inner)}
-              {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
+          <Box marginTop={1} justifyContent="flex-end">
+            <Box flexDirection="row" width={width}>
+              <Box backgroundColor={BUBBLE} paddingX={2} paddingY={1} flexDirection="column" width={width - 1}>
+                {body(inner)}
+                {hidden > 0 && <Text color={RICH.MUTED}>{`... ${hidden} more lines (ctrl+o)`}</Text>}
+              </Box>
+              <Box backgroundColor={BUBBLE_EDGE} width={1} />
             </Box>
           </Box>
         </Box>
       )
     })()
     const rows = e.surface === 'terminal' ? spaceUnder($, e, tall) : 0
-    // A row that belongs to a task (dispatch's marks): its edge.
-    const mark = e.surface === 'terminal' ? userMarkOf(await marksOf($), e.props) : undefined
     const shown = mark === undefined || e.surface !== 'terminal' ? node : edged($, e, node, mark, true, 6 + rowsOf(e.props.text, e.viewport?.columns ?? 80))
     if (rows === 0) return shown
     const { Box } = $.ui.resolve(e)
@@ -943,7 +950,8 @@ export const register: Register = on => {
     )
   })
 
-  // A reply: clean text at a reading width, no bullet.
+  // A reply: clean text at a reading width, no bullet. One empty row above it, and it
+  // is this mod's: Claude Code leaves none.
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     // The width the reply's rows are estimated at, and the rows its wrapped code and headers take beyond that.
     const counted = Math.min((e.viewport?.columns ?? 80) - 2, READING_COLUMNS)
@@ -983,7 +991,7 @@ export const register: Register = on => {
           const room = (e.viewport?.columns ?? 100) - less
           extra += extraRowsOf(text, room, counted)
 
-          return drawRich($, e, text, marksNow, room, marginTop > 0 && e.props.isFirstOfReply, press)
+          return drawRich($, e, text, marksNow, room, marginTop > 0, press)
         }
 
         return drawnAt($, e, parts, width, wide, outer, marginTop)

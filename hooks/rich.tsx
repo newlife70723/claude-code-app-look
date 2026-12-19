@@ -314,11 +314,32 @@ export function typedHeightOf(row: TypedRow, width: number): number {
   return wrappedRows(typedPartsOf(row.text).map(part => part.text).join(''), Math.max(1, width - cells(row.mark)))
 }
 
-/** The typed rows drawn, in a bubble with `width` cells for them (undefined: as wide as they are). */
-export function drawTyped($: EngineInterface, e: ResolveInput<RenderComponent, 'terminal'>, rows: readonly TypedRow[], width: number | undefined): RenderElement {
+/** A tag the message starts with ("[<id>]"), and a picture's label in it. */
+const TYPED_TAG = /^\[([^\]\s]+)\]/
+const TYPED_IMAGE = /(\[Image #\d+\])/
+
+/**
+ * The typed rows drawn, in a bubble with `width` cells for them (undefined: as wide as they are). `colours.link`: a
+ * picture's label. `colours.tag`: the task's colour, where the message starts with the task's tag: a chip in the tag's own
+ * cells, its brackets the chip's sides (no-break spaces, so it is never cut), as a reply's tag line is.
+ */
+export function drawTyped($: EngineInterface, e: ResolveInput<RenderComponent, 'terminal'>, rows: readonly TypedRow[], width: number | undefined, colours: { link?: string; tag?: string } = {}): RenderElement {
   const { Box, Text } = $.ui.resolve(e)
-  const inlineOf = (text: string, key: string) =>
-    typedPartsOf(text).map((part, at) =>
+  const inlineOf = (text: string, key: string): RenderElement[] => {
+    const tag = key === 't0' && colours.tag !== undefined ? TYPED_TAG.exec(text) : null
+    if (tag !== null) {
+      return [
+        <Text key={`${key}-tag`} backgroundColor={colours.tag} color={RICH.CHIP_INK} weight="bold">
+          {`\u00a0${tag[1] ?? ''}\u00a0`}
+        </Text>,
+        ...plainOf(text.slice(tag[0].length), key),
+      ]
+    }
+
+    return plainOf(text, key)
+  }
+  const plainOf = (text: string, key: string): RenderElement[] =>
+    typedPartsOf(text).flatMap((part): { text: string; style?: TypedPart['style']; isLink?: boolean }[] => (part.style !== undefined || colours.link === undefined ? [part] : part.text.split(TYPED_IMAGE).filter(one => one !== '').map(one => ({ text: one, isLink: TYPED_IMAGE.test(one) })))).map((part, at) =>
       part.style === 'code' ? (
         <Text key={`${key}-${at}`} color={RICH.CODE}>
           {part.text}
@@ -328,7 +349,7 @@ export function drawTyped($: EngineInterface, e: ResolveInput<RenderComponent, '
           {part.text}
         </Text>
       ) : (
-        <Text key={`${key}-${at}`} color={RICH.INK}>
+        <Text key={`${key}-${at}`} color={part.isLink === true ? colours.link : RICH.INK}>
           {part.text}
         </Text>
       ),
@@ -389,8 +410,8 @@ export function markColourOf(marks: TaskMarks | undefined, task: string): string
 
 /**
  * A reply's text drawn as rich blocks, `columns` wide. `press`: what a click on
- * the tag chip does (app-look's tag-line reference), if anything. `isFirst`: the
- * first block of the reply (a blank row above it, as in the probe).
+ * the tag chip does (app-look's tag-line reference), if anything.
+ * `hasSpaceAbove`: an empty row above it (not for a part whose edge has one).
  */
 export function drawRich(
   $: EngineInterface,
@@ -398,7 +419,7 @@ export function drawRich(
   text: string,
   marks: TaskMarks | undefined,
   columns: number,
-  isFirst: boolean,
+  hasSpaceAbove: boolean,
   press?: { key: string; label: string; onPress: () => void },
 ): RenderElement {
   const { Box, Button, Text } = $.ui.resolve(e)
@@ -407,13 +428,15 @@ export function drawRich(
 
   const body = parseBlocks(text).map((block, at) => {
     const key = `b${at}`
+    // The row above the first block is the whole text's own (below), whatever the block: never two.
+    const above = at === 0 ? 0 : 1
     if (block.kind === 'tag') {
       task = block.task
       const color = markColourOf(marks, block.task) ?? (block.task === '' ? RICH.MUTED : RICH.ACCENT)
       const label = block.task === '' ? 'manager' : block.task
       const used = cells(label) + cells(block.ref) + 5
       const chip = (
-        <Box key={key} flexDirection="row" marginTop={at === 0 ? 0 : 1}>
+        <Box key={key} flexDirection="row" marginTop={above}>
           <Text backgroundColor={color} color={RICH.CHIP_INK} weight="bold">{` ${label} `}</Text>
           <Text color={RICH.MUTED}>{block.ref === '' ? ' ' : ` ${block.ref} `}</Text>
           <Text color={RICH.LINE}>{'─'.repeat(Math.max(2, room - used))}</Text>
@@ -434,7 +457,7 @@ export function drawRich(
       const bar = isAction ? RICH.ACCENT : (markColourOf(marks, task) ?? RICH.ACCENT)
 
       return (
-        <Box key={key} flexDirection="row" marginTop={1}>
+        <Box key={key} flexDirection="row" marginTop={above}>
           <Text color={bar}>{block.level <= 2 ? '█ ' : '▍ '}</Text>
           <Text weight="bold" color={isAction ? RICH.ACCENT : RICH.INK}>
             {plain(block.text)}
@@ -445,7 +468,7 @@ export function drawRich(
     }
     if (block.kind === 'quote') {
       return (
-        <Box key={key} flexDirection="row" marginTop={1} width={room}>
+        <Box key={key} flexDirection="row" marginTop={above} width={room}>
           <Text color={block.isWarning ? RICH.WARN : RICH.LINE}>{'┃ '}</Text>
           <Text wrap="wrap">{inline(Text, block.text, block.isWarning ? RICH.WARN : RICH.MUTED, key)}</Text>
         </Box>
@@ -474,7 +497,7 @@ export function drawRich(
       const rule = <Text color={RICH.LINE}>{'─'.repeat(Math.min(room, widest))}</Text>
 
       return (
-        <Box key={key} flexDirection="column" marginTop={1} alignSelf="flex-start" {...(widest > room ? { width: room } : {})}>
+        <Box key={key} flexDirection="column" marginTop={above} alignSelf="flex-start" {...(widest > room ? { width: room } : {})}>
           {rule}
           {block.lang !== '' && <Text color={RICH.MUTED}>{block.lang}</Text>}
           {block.lines.map((one, n) =>
@@ -495,7 +518,7 @@ export function drawRich(
       const isResult = /^\*\*(Result|結果)/.test(block.text)
 
       return (
-        <Box key={key} marginTop={1} width={room}>
+        <Box key={key} marginTop={above} width={room}>
           <Text wrap="wrap">{inline(Text, block.text, isResult ? RICH.GOOD : RICH.INK, key)}</Text>
         </Box>
       )
@@ -504,7 +527,7 @@ export function drawRich(
     const hasHead = block.head.some(cell => cell !== '')
 
     return (
-      <Box key={key} flexDirection="column" borderStyle="round" borderColor={RICH.LINE} alignSelf="flex-start" marginTop={1}>
+      <Box key={key} flexDirection="column" borderStyle="round" borderColor={RICH.LINE} alignSelf="flex-start" marginTop={above}>
         {hasHead && (
           <Box flexDirection="row" backgroundColor={RICH.HEAD_GROUND}>
             {widths.map((width, c) => (
@@ -530,7 +553,7 @@ export function drawRich(
   })
 
   return (
-    <Box flexDirection="column" paddingLeft={1} marginTop={isFirst ? 1 : 0}>
+    <Box flexDirection="column" paddingLeft={1} marginTop={hasSpaceAbove ? 1 : 0}>
       {body}
     </Box>
   )

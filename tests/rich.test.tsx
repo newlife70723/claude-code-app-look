@@ -300,7 +300,7 @@ test('text that only looks like Markdown is drawn as typed, every character of i
   // An unclosed fence: its lines are text, the Markdown in them aside.
   expect(typedRowsOf(['```sh', 'ls', 'pwd']).map(row => row.kind)).toEqual(['text', 'text', 'text'])
   const bubble = await $.ui.mount(bubbleSite(lines.slice(0, 5).join('\n'), 'u2'))
-  expect((await textsOf(bubble)).filter(one => one.color === RICH.INK).map(one => one.text)).toEqual(lines.slice(0, 5))
+  expect((await textsOf(bubble)).filter(one => one.color === RICH.INK || one.color === '#7aa2f7').map(one => one.text)).toEqual(lines.slice(0, 5))
   await bubble.unmount()
 })
 
@@ -325,10 +325,31 @@ test('the bubble keeps its limit of 14 lines, its note and the task edge; its wi
   expect(texts.some(one => one.text === '... 6 more lines (ctrl+o)')).toBe(true)
   expect(texts.filter(one => one.text === '●').map(one => one.color)).toEqual(['#e0af4f'])
   await long.unmount()
-  // "go now" drawn: 6 cells and 6 of padding, its stars not counted.
+  // "go now" drawn: 6 cells and two each side, its stars not counted.
   const short = await $.ui.mount(bubbleSite('**go** now', 'u4'))
-  expect((await short.findAll({ type: 'Box' })).find(one => one.props.backgroundColor === '#343b4a')?.props.width).toBe(12)
+  expect((await short.findAll({ type: 'Box' })).find(one => one.props.backgroundColor === '#262d3b')?.props.width).toBe(10)
   await short.unmount()
+})
+
+test("a task's tag in front is a chip in the task's colour, in the tag's own cells; a picture's label is blue; another tag, or one further on, stays as typed", async ($, on) => {
+  engine(on, MARKS)
+  const tagged = await $.ui.mount(bubbleSite('[fe-keys] see [Image #12] and [fe-keys]\n[fe-keys] again', 'c1'))
+  const texts = (await textsOf(tagged)).filter(one => one.color !== undefined)
+  const chips = texts.filter(one => one.ground !== undefined)
+  expect(chips).toHaveLength(1)
+  expect(chips[0]).toMatchObject({ text: '\u00a0fe-keys\u00a0', color: RICH.CHIP_INK, weight: 'bold', ground: MARKS.tasks['fe-keys']?.colour })
+  expect(chips[0]?.text.length).toBe('[fe-keys]'.length)
+  // The task's edge takes two cells at the left: the rule is two shorter, so it ends where every other does.
+  expect((await textsOf(tagged)).find(one => /^─+$/.test(one.text))?.text.length).toBe(96)
+  expect(texts.find(one => one.text === '[Image #12]')?.color).toBe('#7aa2f7')
+  expect(texts.find(one => one.text === ' and [fe-keys]')?.color).toBe(RICH.INK)
+  expect(texts.find(one => one.text === '[fe-keys] again')?.color).toBe(RICH.INK)
+  await tagged.unmount()
+  const other = await $.ui.mount(bubbleSite('[nobody] hello', 'c2'))
+  expect((await textsOf(other)).find(one => /^─+$/.test(one.text))?.text.length).toBe(98)
+  expect((await textsOf(other)).some(one => one.ground !== undefined)).toBe(false)
+  expect((await textsOf(other)).some(one => one.text === '[nobody] hello')).toBe(true)
+  await other.unmount()
 })
 
 test('/app-look rich off: the bubble shows the text as typed, marks and all, still in the ink', async ($, on) => {
@@ -358,7 +379,8 @@ test('the blank rows count the bubble as it wraps in its own width', async ($, o
   }
   // At 106 columns the text has 72 cells.
   const one = await blankUnder('x'.repeat(72))
-  expect(one).toBeGreaterThan(0)
+  // One line takes six rows: the empty one, the rule, the empty one under it, a row of ground, the text, a row of ground; 8 of the 60 are kept for the prompt.
+  expect(one).toBe(60 - 8 - 6)
   expect(await blankUnder('x'.repeat(73))).toBe(one - 1)
   expect(await blankUnder(`${'a\n'.repeat(19)}b`)).toBe(one - 14)
 })

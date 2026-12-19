@@ -375,8 +375,25 @@ test('with task marks, a numbered tag line is a plain button drawn as written, n
   await reply.unmount()
 })
 
-/** Draws "hello" with a given environment: the grounds of the bubble's colour, and its texts. */
-async function bubbleOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<{ grounds: unknown[][]; texts: (string | undefined)[] }> {
+for (const isRich of [true, false]) {
+  test(`one empty row above a reply, whatever it starts with, first or after a tool (rich ${isRich ? 'on' : 'off'})`, async ($, on) => {
+    if (!isRich) richOff(on)
+    marks(on, undefined)
+    const openers = ['Text.', '## Heading', '> quote', '- one\n- two', '```sh\nls\n```', '| a | b |\n|---|---|\n| 1 | 2 |', '── [x] ──\nText.']
+    for (const [at, text] of openers.entries()) {
+      for (const isFirstOfReply of [true, false]) {
+        const reply = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'AssistantMessage', requestId: `m${at}${String(isFirstOfReply)}`, viewport: { columns: 100, rows: 40 }, props: { text, isFirstOfReply } })
+        // The whole reply's box, then its first block's.
+        const [outer, first] = (await reply.findAll({ type: 'Box' })).map(one => one.props.marginTop ?? 0)
+        expect([text, outer, first ?? 0]).toEqual([text, 1, 0])
+        await reply.unmount()
+      }
+    }
+  })
+}
+
+/** Draws "hello" with a given environment: its boxes on a ground, the row that holds them, its texts, the rule above. */
+async function bubbleOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<{ grounds: unknown[][]; widths: unknown[]; texts: (string | undefined)[] }> {
   mock.env(on, variables)
   const bubble = await $.ui.mount({
     plugin: 'app-look',
@@ -386,11 +403,13 @@ async function bubbleOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
     viewport: { columns: 80, rows: 30 },
     props: { text: 'hello', origin: { kind: 'composer' }, isExpanded: false } as never,
   })
-  const grounds = (await bubble.findAll({ type: 'Box' })).filter(one => one.props.backgroundColor === '#343b4a').map(one => [one.props.width, one.props.paddingX, one.props.paddingY])
+  const boxes = await bubble.findAll({ type: 'Box' })
+  const grounds = boxes.filter(one => one.props.backgroundColor !== undefined).map(one => [one.props.backgroundColor, one.props.width, one.props.paddingX, one.props.paddingY])
+  const widths = boxes.filter(one => one.props.width !== undefined && one.props.backgroundColor === undefined).map(one => one.props.width)
   const texts = (await bubble.findAll({ type: 'Text' })).map(one => one.text)
   await bubble.unmount()
 
-  return { grounds, texts }
+  return { grounds, widths, texts }
 }
 
 for (const [name, variables] of [
@@ -399,10 +418,13 @@ for (const [name, variables] of [
   ['iTerm', { TERM_PROGRAM: 'iTerm.app', HOME: '/Users/someone' }],
   ['tmux', { TERM_PROGRAM: 'tmux', HOME: '/Users/someone' }],
 ] as [string, Record<string, string>][]) {
-  test(`${name}: the bubble is one block, closed with whole rows of its ground; no part-filled glyphs`, async ($, on) => {
-    const { grounds, texts } = await bubbleOf($, on, variables)
-    // "hello" is 5 cells, and 3 of padding on each side: 11 wide.
-    expect(grounds).toEqual([[11, 3, 1]])
+  test(`${name}: the bubble is a block with a row of ground above and below the text, closed by a blue bar where the rule ends; no part-filled glyphs`, async ($, on) => {
+    const { grounds, widths, texts } = await bubbleOf($, on, variables)
+    // "hello" is 5 cells, two cells of the ground on each side and a row above and below, then the blue cell.
+    expect(grounds).toEqual([['#262d3b', 9, 2, 1], ['#7aa2f7', 1, undefined, undefined]])
+    // All of it as wide as the rule (80 less 2), the bubble at its right end.
+    expect(widths).toEqual([78, 10])
+    expect(texts.find(text => /^─+$/.test(text ?? ''))?.length).toBe(78)
     expect(texts).toContain('hello')
     expect(texts.some(text => /[\u2580-\u259f\u{1FB00}-\u{1FBFF}]/u.test(text ?? ''))).toBe(false)
   })
