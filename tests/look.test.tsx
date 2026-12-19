@@ -393,8 +393,20 @@ async function stripsOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
 }
 
 // "hello" is 5 cells, and 3 of padding on each side: 11 wide.
-test('in Apple Terminal the bubble is closed with half blocks, as wide as its ground', async ($, on) => {
-  expect(await stripsOf($, on, { TERM_PROGRAM: 'Apple_Terminal' })).toEqual(['\u2584'.repeat(11), '\u2580'.repeat(11)])
+test('in Apple Terminal the bubble is closed with whole rows of its ground: no half blocks, so no seam', async ($, on) => {
+  expect(await stripsOf($, on, { TERM_PROGRAM: 'Apple_Terminal' })).toEqual([])
+  const bubble = await $.ui.mount({
+    plugin: 'app-look',
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 's2',
+    viewport: { columns: 80, rows: 30 },
+    props: { text: 'hello', origin: { kind: 'composer' }, isExpanded: false } as never,
+  })
+  const grounds = (await bubble.findAll({ type: 'Box' })).filter(one => one.props.backgroundColor === '#343b4a')
+  expect(grounds.map(one => [one.props.width, one.props.paddingX, one.props.paddingY])).toEqual([[11, 3, 1]])
+  expect(await bubble.findAll({ type: 'Text', text: /[\u2580\u2584]/ })).toHaveLength(0)
+  await bubble.unmount()
 })
 
 const ROUNDED = [`\u{1FB48}${'\u{1FB2D}'.repeat(9)}\u{1FB3D}`, `\u{1FB63}${'\u{1FB02}'.repeat(9)}\u{1FB58}`]

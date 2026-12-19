@@ -1,6 +1,7 @@
 import type { EngineInterface, Register, RenderComponent, RenderElement, ResolveInput } from 'claude-code'
 import type { TaskMark, TaskMarks } from '../types'
-import { drawRich, extraRowsOf, isRichOn, rich, RICH_STORE } from './rich'
+import { checkFontSoon, fontCommand } from './font'
+import { drawRich, drawTyped, extraRowsOf, isRichOn, RICH, rich, RICH_STORE, typedHeightOf, typedRowsOf, typedTextOf, wrappedRows } from './rich'
 
 // The terminal's conversation, laid out the way the Claude Code app lays it:
 //   - what the person typed is a bubble on the right;
@@ -721,12 +722,14 @@ function drawnAt(
 }
 
 /**
- * The bubble's top and bottom rows, `width` cells each. Apple Terminal's fonts
- * lack the Symbols for Legacy Computing (it shows a "?" box for each), so
- * there the strips are ordinary half blocks with square corners.
+ * The bubble's top and bottom rows, `width` cells each. Undefined in Apple
+ * Terminal: its fonts lack the Symbols for Legacy Computing (a "?" box for
+ * each), and a half block does not meet the ground of the row beside it there
+ * (a dark line between them), so the bubble is closed with whole rows of its
+ * own ground instead.
  */
-export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: string; below: string } {
-  if (isAppleTerminal) return { above: '▄'.repeat(width), below: '▀'.repeat(width) }
+export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: string; below: string } | undefined {
+  if (isAppleTerminal) return undefined
 
   return {
     above: `\u{1FB48}${'\u{1FB2D}'.repeat(width - 2)}\u{1FB3D}`,
@@ -737,9 +740,12 @@ export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: 
 export const register: Register = on => {
 
   // /app-look rich on|off: rich replies (hooks/rich.tsx) or app-look's plain drawing; kept in the store.
+  // /app-look font [menlo|restore]: the font of this Apple Terminal window (hooks/font.tsx).
   on('command.run', { command: 'app-look' }, async ($, e) => {
+    const font = /^font(?:\s+(menlo|restore))?$/i.exec(String(e.args ?? '').trim())
+    if (font !== null) return { text: await fontCommand($, (font[1] ?? '').toLowerCase()) }
     const word = /^rich\s+(on|off)$/i.exec(String(e.args ?? '').trim())?.[1]?.toLowerCase()
-    if (word === undefined) return { text: `app-look: rich replies are ${(await isRichOn($)) ? 'on' : 'off'}. /app-look rich off draws them plain; /app-look rich on draws them rich.` }
+    if (word === undefined) return { text: `app-look: rich replies are ${(await isRichOn($)) ? 'on' : 'off'}. /app-look rich off draws them plain; /app-look rich on draws them rich. /app-look font shows the font of this Apple Terminal window (font menlo, font restore).` }
     rich.isOn = word === 'on'
     rich.isRead = true
     await $.store.set(RICH_STORE, rich.isOn).catch(() => undefined)
@@ -749,7 +755,7 @@ export const register: Register = on => {
   })
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'app-look', description: 'app-look: /app-look rich off draws replies plain (Markdown at the reading width); /app-look rich on draws them rich again' }).catch(() => undefined)
+    await $.command.register({ name: 'app-look', description: 'app-look: /app-look rich off draws replies plain (Markdown at the reading width); /app-look rich on draws them rich again; /app-look font shows this Apple Terminal window\'s font, font menlo sets it, font restore puts it back' }).catch(() => undefined)
     await isRichOn($)
     if (e.isInteractive && e.surface === 'terminal' && !thumb.isWatching) {
       try {
@@ -759,6 +765,8 @@ export const register: Register = on => {
         // no clock: no picture above the prompt
       }
     }
+    // Apple Terminal only: a font that lacks the glyphs drawn here is told, once (hooks/font.tsx).
+    if (e.isInteractive && e.surface === 'terminal') checkFontSoon($, line => logTop($, line))
 
     return next(e)
   })
@@ -874,6 +882,8 @@ export const register: Register = on => {
 
   // What the person typed: a bubble on the right.
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    // The rows the bubble takes, once it is laid out below; else an estimate.
+    let tall = 4 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isExpanded || e.props.origin.kind !== 'composer') return next(e)
       const text = e.props.text.replace(/\s+$/, '')
@@ -892,19 +902,22 @@ export const register: Register = on => {
       const all = text.split(/\r?\n/)
       const shown = all.slice(0, BUBBLE_MAX_LINES)
       const hidden = all.length - shown.length
+      // The Markdown in it drawn as a reply's is, line by line (hooks/rich.tsx); /app-look rich off: as typed.
+      const typed = (await isRichOn($)) ? typedRowsOf(all).slice(0, BUBBLE_MAX_LINES) : undefined
+      const body = (width: number | undefined): RenderElement => (typed === undefined ? <Text color={RICH.INK}>{shown.join('\n')}</Text> : drawTyped($, e, typed, width))
       const columns = e.viewport?.columns
       if (columns === undefined) {
         return (
           <Box marginTop={1}>
             <Box backgroundColor={BUBBLE} paddingX={2} flexDirection="column">
-              <Text>{shown.join('\n')}</Text>
+              {body(undefined)}
               {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
             </Box>
           </Box>
         )
       }
       const room = Math.max(20, Math.floor((columns - 6) * BUBBLE_SHARE))
-      const longest = Math.max(...shown.map(widthOf), hidden > 0 ? 28 : 0)
+      const longest = Math.max(...(typed?.map(typedTextOf) ?? shown).map(widthOf), hidden > 0 ? 28 : 0)
       const rule = <Text dimColor>{'─'.repeat(Math.max(1, columns - 2))}</Text>
 
       // A filled, rounded rectangle with no outline, the text padded inside it.
@@ -914,28 +927,33 @@ export const register: Register = on => {
       // Windows Terminal draws itself), ending at each corner in a wedge that
       // slopes from nothing to the strip's height over one cell: about 45
       // degrees. Quarter blocks at the corners, tried first, read as notches.
-      // Apple Terminal cannot draw these glyphs: half blocks there.
-      const width = Math.min(longest, room) + 6
+      // Apple Terminal cannot draw these glyphs: whole rows of the ground there.
+      const inner = Math.min(longest, room)
+      const width = inner + 6
       const terminal = await $.env.get('TERM_PROGRAM').catch(() => undefined)
-      const { above, below } = bubbleStrips(width, terminal === 'Apple_Terminal')
+      const strips = bubbleStrips(width, terminal === 'Apple_Terminal')
+      // The blank row above, the rule, the rows that close the bubble, and its lines as they wrap.
+      tall = 4 + (hidden > 0 ? 1 : 0)
+      for (const row of typed ?? []) tall += typedHeightOf(row, inner)
+      if (typed === undefined) for (const line of shown) tall += wrappedRows(line, inner)
 
       return (
         <Box marginTop={1} width={columns - 1} flexDirection="column">
           {rule}
           <Box justifyContent="flex-end">
             <Box flexDirection="column" width={width}>
-              <Text color={BUBBLE}>{above}</Text>
-              <Box backgroundColor={BUBBLE} paddingX={3} flexDirection="column" width={width}>
-                <Text>{shown.join('\n')}</Text>
+              {strips !== undefined && <Text color={BUBBLE}>{strips.above}</Text>}
+              <Box backgroundColor={BUBBLE} paddingX={3} paddingY={strips === undefined ? 1 : 0} flexDirection="column" width={width}>
+                {body(inner)}
                 {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
               </Box>
-              <Text color={BUBBLE}>{below}</Text>
+              {strips !== undefined && <Text color={BUBBLE}>{strips.below}</Text>}
             </Box>
           </Box>
         </Box>
       )
     })()
-    const rows = e.surface === 'terminal' ? spaceUnder($, e, 4 + rowsOf(e.props.text, (e.viewport?.columns ?? 80) * BUBBLE_SHARE)) : 0
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, tall) : 0
     // A row that belongs to a task (dispatch's marks): its edge.
     const mark = e.surface === 'terminal' ? userMarkOf(await marksOf($), e.props) : undefined
     const shown = mark === undefined || e.surface !== 'terminal' ? node : edged($, e, node, mark, true, 6 + rowsOf(e.props.text, e.viewport?.columns ?? 80))

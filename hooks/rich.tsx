@@ -225,6 +225,161 @@ function inline(Text: Resolved['Text'], text: string, color: string, key: string
   })
 }
 
+// ---- what the person typed ---------------------------------------------------
+//
+// The bubble draws the Markdown in it as a reply's, but line by line: one typed line is one row
+// (or more, wrapped), in its order, empty lines and spaces kept. Only what is surely Markdown is
+// drawn as such; all else (a path, a glob, a lone * or #, a tag, an unclosed fence) is as typed.
+
+export type TypedRow =
+  | { kind: 'text'; text: string }
+  | { kind: 'item'; mark: string; text: string }
+  | { kind: 'code'; text: string }
+  | { kind: 'fence'; lang: string }
+
+const TYPED_FENCE = /^\s*```\s*([^\s`]*)\s*$/
+const TYPED_ITEM = /^(\s*)([-*]|\d{1,3}[.)])(\s+)(\S.*)$/
+
+/** The typed lines as rows, one each. A fence is one only where it is closed; a list, from two entries on. */
+export function typedRowsOf(lines: readonly string[]): TypedRow[] {
+  const rows: TypedRow[] = []
+  // The entry nearest to line `at` in a direction, over empty and indented lines: whether there is one of the same sort.
+  const hasNext = (at: number, step: 1 | -1, isNumber: boolean): boolean => {
+    for (let one = at + step; one >= 0 && one < lines.length; one += step) {
+      const line = lines[one] ?? ''
+      const item = TYPED_ITEM.exec(line)
+      if (item !== null && /\d/.test(item[2] ?? '') === isNumber) return true
+      if (line.trim() !== '' && !/^\s{2,}/.test(line)) return false
+    }
+
+    return false
+  }
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at] ?? ''
+    const fence = TYPED_FENCE.exec(line)
+    const end = fence === null ? -1 : lines.findIndex((one, n) => n > at && /^\s*```\s*$/.test(one))
+    if (fence !== null && end > at) {
+      rows.push({ kind: 'fence', lang: fence[1] ?? '' })
+      for (const one of lines.slice(at + 1, end)) rows.push({ kind: 'code', text: one })
+      rows.push({ kind: 'fence', lang: '' })
+      at = end
+      continue
+    }
+    const item = TYPED_ITEM.exec(line)
+    const isNumber = /\d/.test(item?.[2] ?? '')
+    if (item !== null && (hasNext(at, 1, isNumber) || hasNext(at, -1, isNumber))) {
+      rows.push({ kind: 'item', mark: `${item[1] ?? ''}${isNumber ? (item[2] ?? '') : '•'}${item[3] ?? ''}`, text: item[4] ?? '' })
+      continue
+    }
+    rows.push({ kind: 'text', text: line })
+  }
+
+  return rows
+}
+
+export type TypedPart = { text: string; style?: 'bold' | 'code' }
+
+// `code`, or **bold** that stands as a word of its own: no space or slash at its inner ends, no letter, digit, slash or
+// star against its outer ones (2**3**4, src/**/lib/** and the like stay as typed).
+const TYPED_INLINE = /(?<!`)`(?![\s`])([^`]*[^\s`])`(?!`)|(?<![*\w/\\])\*\*(?![\s/*])([^*]*[^\s/*])\*\*(?![*\w/\\])/g
+
+/** A typed line cut into plain, bold and code parts. */
+export function typedPartsOf(line: string): TypedPart[] {
+  const parts: TypedPart[] = []
+  let from = 0
+  for (const found of line.matchAll(TYPED_INLINE)) {
+    if (found.index > from) parts.push({ text: line.slice(from, found.index) })
+    parts.push(found[1] !== undefined ? { text: found[1], style: 'code' } : { text: found[2] ?? '', style: 'bold' })
+    from = found.index + found[0].length
+  }
+  if (from < line.length) parts.push({ text: line.slice(from) })
+
+  return parts
+}
+
+/** A row's text as it is drawn, for measuring. */
+export function typedTextOf(row: TypedRow): string {
+  if (row.kind === 'fence') return '─'.repeat(Math.max(CODE_RULE_MIN, cells(row.lang) + 6))
+  if (row.kind === 'code') return row.text
+  const text = typedPartsOf(row.text).map(part => part.text).join('')
+
+  return row.kind === 'item' ? `${row.mark}${text}` : text
+}
+
+/** The rows a typed row takes at `width` cells (an entry's text is wrapped beside its mark). */
+export function typedHeightOf(row: TypedRow, width: number): number {
+  if (row.kind === 'fence') return 1
+  if (row.kind !== 'item') return wrappedRows(typedTextOf(row), width)
+
+  return wrappedRows(typedPartsOf(row.text).map(part => part.text).join(''), Math.max(1, width - cells(row.mark)))
+}
+
+/** The typed rows drawn, in a bubble with `width` cells for them (undefined: as wide as they are). */
+export function drawTyped($: EngineInterface, e: ResolveInput<RenderComponent, 'terminal'>, rows: readonly TypedRow[], width: number | undefined): RenderElement {
+  const { Box, Text } = $.ui.resolve(e)
+  const inlineOf = (text: string, key: string) =>
+    typedPartsOf(text).map((part, at) =>
+      part.style === 'code' ? (
+        <Text key={`${key}-${at}`} color={RICH.CODE}>
+          {part.text}
+        </Text>
+      ) : part.style === 'bold' ? (
+        <Text key={`${key}-${at}`} color={RICH.INK} weight="bold">
+          {part.text}
+        </Text>
+      ) : (
+        <Text key={`${key}-${at}`} color={RICH.INK}>
+          {part.text}
+        </Text>
+      ),
+    )
+
+  return (
+    <Box flexDirection="column">
+      {rows.map((row, at) => {
+        const key = `t${at}`
+        if (row.kind === 'fence') {
+          const wide = width ?? CODE_RULE_MIN
+          const rule = row.lang === '' ? '─'.repeat(wide) : `── ${row.lang} ${'─'.repeat(Math.max(2, wide - cells(row.lang) - 4))}`
+
+          return (
+            <Text key={key} color={RICH.MUTED} wrap="truncate-end">
+              {rule}
+            </Text>
+          )
+        }
+        // An empty Text takes no row: an empty line is a Box one row high.
+        if (row.text.trim() === '') return <Box key={key} height={1} />
+        if (row.kind === 'code') {
+          return (
+            <Text key={key} color={RICH.CODE} wrap="wrap">
+              {row.text}
+            </Text>
+          )
+        }
+        if (row.kind === 'item') {
+          return (
+            <Box key={key} flexDirection="row">
+              <Box flexShrink={0}>
+                <Text color={RICH.ACCENT}>{row.mark}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="wrap">{inlineOf(row.text, key)}</Text>
+              </Box>
+            </Box>
+          )
+        }
+
+        return (
+          <Text key={key} wrap="wrap">
+            {inlineOf(row.text, key)}
+          </Text>
+        )
+      })}
+    </Box>
+  )
+}
+
 /** A task's colour in dispatch's marks, by its key or its id (any case). */
 export function markColourOf(marks: TaskMarks | undefined, task: string): string | undefined {
   const tasks = marks?.tasks ?? {}

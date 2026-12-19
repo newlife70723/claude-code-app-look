@@ -3,7 +3,7 @@
 
 import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
-import { extraRowsOf, parseBlocks, RICH, widthsOf, wrappedRows } from '../hooks/rich'
+import { extraRowsOf, parseBlocks, RICH, typedHeightOf, typedPartsOf, typedRowsOf, typedTextOf, widthsOf, wrappedRows } from '../hooks/rich'
 
 const REPLY = [
   '── [fe-keys] #1840 ──',
@@ -259,4 +259,106 @@ test('the blank rows under a reply are fewer by the rows its wrapped code takes'
   expect(await blankUnder('z'.repeat(77))).toBe(fits - 1)
   // Four rows drawn, where its line counted at 78 cells is three (230 / 78).
   expect(await blankUnder('z'.repeat(230))).toBe(fits - 3)
+})
+
+const bubbleSite = (text: string, requestId: string, more: Record<string, unknown> = {}, columns = 100) =>
+  ({ plugin: 'app-look', surface: 'terminal', component: 'UserMessage', requestId, viewport: { columns, rows: 40 }, props: { text, origin: { kind: 'composer' }, isExpanded: false, ...more } }) as never
+
+const TYPED = ['[mods] 請看 **這一段**，`npm run build`', '', '- 第一點 `a_b.ts`', '  2. 不是同一種', '- 第二點', '```sh', '  ls  -l', '', '```', '謝謝'].join('\n')
+
+test('the bubble draws what was typed line by line: bold, code, a list, a code block, in the rich ink', async ($, on) => {
+  engine(on, undefined)
+  const bubble = await $.ui.mount(bubbleSite(TYPED, 'u1'))
+  const texts = (await textsOf(bubble)).filter(one => one.color !== undefined)
+  expect(texts.find(one => one.text === '這一段')).toMatchObject({ color: RICH.INK, weight: 'bold' })
+  // Code on the bubble's own ground.
+  expect(texts.find(one => one.text === 'npm run build')).toMatchObject({ color: RICH.CODE, ground: undefined })
+  expect(texts.find(one => one.text === '[mods] 請看 ')?.color).toBe(RICH.INK)
+  expect(texts.filter(one => one.text === '• ').map(one => one.color)).toEqual([RICH.ACCENT, RICH.ACCENT])
+  expect(texts.find(one => one.text === '  ls  -l')?.color).toBe(RICH.CODE)
+  expect(texts.filter(one => /^── sh ─+$|^─{12,}$/.test(one.text) && one.color === RICH.MUTED)).toHaveLength(2)
+  // The two empty lines (one in the code) keep their rows.
+  expect((await bubble.findAll({ type: 'Box' })).filter(one => one.props.height === 1)).toHaveLength(2)
+  await bubble.unmount()
+
+  // ctrl+o: the engine's own row, in full.
+  const full = await $.ui.mount(bubbleSite(TYPED, 'u1', { isExpanded: true }))
+  expect((await textsOf(full)).map(one => one.text)).toEqual(['engine'])
+  await full.unmount()
+})
+
+test('text that only looks like Markdown is drawn as typed, every character of it', async ($, on) => {
+  engine(on, undefined)
+  const lines = [
+    '[mods] see src/my_file_name.ts and __init__.py', '[Image #1]', '# not a heading', '#', '*', '* one lone star', '- one lone dash', '1. one lone number',
+    '2 * 3 * 4 and 2**3**4', 'call(x**y** z)', 'src/**/lib/** and /**/x/**', 'a ` b ` c', "don`t", '``double``', '** not bold **', '****', '```not a fence', '    indented   text  with  spaces', 'C:\\a\\b | c > d',
+  ]
+  for (const line of lines) {
+    expect(typedRowsOf([line])).toEqual([{ kind: 'text', text: line }])
+    expect(typedPartsOf(line)).toEqual([{ text: line }])
+  }
+  // An unclosed fence: its lines are text, the Markdown in them aside.
+  expect(typedRowsOf(['```sh', 'ls', 'pwd']).map(row => row.kind)).toEqual(['text', 'text', 'text'])
+  const bubble = await $.ui.mount(bubbleSite(lines.slice(0, 5).join('\n'), 'u2'))
+  expect((await textsOf(bubble)).filter(one => one.color === RICH.INK).map(one => one.text)).toEqual(lines.slice(0, 5))
+  await bubble.unmount()
+})
+
+test('each typed line is one row, in its order; only the marks of real Markdown are gone', () => {
+  const rows = typedRowsOf(TYPED.split('\n'))
+  expect(rows.map(row => row.kind)).toEqual(['text', 'text', 'item', 'text', 'item', 'fence', 'code', 'code', 'fence', 'text'])
+  expect(rows.filter(row => row.kind !== 'fence').map(typedTextOf)).toEqual(['[mods] 請看 這一段，npm run build', '', '• 第一點 a_b.ts', '  2. 不是同一種', '• 第二點', '  ls  -l', '', '謝謝'])
+  // Numbers stay the numbers typed.
+  expect(typedRowsOf(['3) c', '7) g']).map(typedTextOf)).toEqual(['3) c', '7) g'])
+  expect(typedPartsOf('**粗體**字 `x` **`y`**')).toEqual([{ text: '粗體', style: 'bold' }, { text: '字 ' }, { text: 'x', style: 'code' }, { text: ' ' }, { text: '`y`', style: 'bold' }])
+  // An entry wraps beside its mark: 10 cells, 2 of them the mark's.
+  expect(typedHeightOf({ kind: 'item', mark: '• ', text: '一二三四五' }, 10)).toBe(2)
+  expect(typedHeightOf({ kind: 'text', text: '一二三四五' }, 10)).toBe(1)
+})
+
+test('the bubble keeps its limit of 14 lines, its note and the task edge; its width follows what is drawn', async ($, on) => {
+  engine(on, MARKS)
+  const long = await $.ui.mount(bubbleSite(`[fe-keys] **go**\n${Array.from({ length: 19 }, (_, n) => `line ${n}`).join('\n')}`, 'u3'))
+  const texts = await textsOf(long)
+  expect(texts.some(one => one.text === 'line 12')).toBe(true)
+  expect(texts.some(one => one.text === 'line 13')).toBe(false)
+  expect(texts.some(one => one.text === '... 6 more lines (ctrl+o)')).toBe(true)
+  expect(texts.filter(one => one.text === '●').map(one => one.color)).toEqual(['#e0af4f'])
+  await long.unmount()
+  // "go now" drawn: 6 cells and 6 of padding, its stars not counted.
+  const short = await $.ui.mount(bubbleSite('**go** now', 'u4'))
+  expect((await short.findAll({ type: 'Box' })).find(one => one.props.backgroundColor === '#343b4a')?.props.width).toBe(12)
+  await short.unmount()
+})
+
+test('/app-look rich off: the bubble shows the text as typed, marks and all, still in the ink', async ($, on) => {
+  engine(on, undefined, new Map<string, unknown>([['rich-on', false]]))
+  const bubble = await $.ui.mount(bubbleSite(TYPED, 'u5'))
+  expect((await textsOf(bubble)).find(one => one.text === TYPED)?.color).toBe(RICH.INK)
+  await bubble.unmount()
+})
+
+test('the blank rows count the bubble as it wraps in its own width', async ($, on) => {
+  engine(on, undefined)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.scroll', () => ({}) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  let turn = 0
+  const blankUnder = async (text: string): Promise<number> => {
+    turn += 1
+    await $.turn.start({ text, turnId: `t${turn}` })
+    const submitting = $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false } as never)
+    for (let one = 0; one < 20; one++) await Promise.resolve()
+    const bubble = await $.ui.mount({ ...(bubbleSite(text, `b${turn}`) as object), viewport: { columns: 106, rows: 60, isFullscreen: true } } as never)
+    const heights = (await bubble.findAll({ type: 'Box' })).map(one => one.props.height).filter((one): one is number => typeof one === 'number')
+    await submitting
+    await bubble.unmount()
+
+    return heights.at(-1) ?? 0
+  }
+  // At 106 columns the text has 72 cells.
+  const one = await blankUnder('x'.repeat(72))
+  expect(one).toBeGreaterThan(0)
+  expect(await blankUnder('x'.repeat(73))).toBe(one - 1)
+  expect(await blankUnder(`${'a\n'.repeat(19)}b`)).toBe(one - 14)
 })
