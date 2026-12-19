@@ -1,6 +1,6 @@
 // Rich replies: a reply's Markdown drawn again block by block, as the look-probe drew it: the tag
 // line as a chip in the task's colour, headings with a colour bar, tables framed with a header ground,
-// warning quotes, lists with an amber mark, code in a round frame. Colours, widths and the parser
+// warning quotes, lists with an amber mark, code between two lines. Colours, widths and the parser
 // are the probe's; app-look draws the rest around it (task edge, reading width, blank rows).
 // /app-look rich off gives app-look's plain drawing back; /app-look rich on again.
 
@@ -56,8 +56,8 @@ const plain = (text: string): string => text.replace(/\*\*/g, '').replace(/`/g, 
 /** The cells a reply's blocks may take, `columns` being what the reply has (a window narrower than 20 is taken as 20). */
 const roomOf = (columns: number): number => Math.min(Math.max(20, columns) - 4, 120)
 
-/** The cells a code line may take: the room less the frame and its padding. */
-const CODE_FRAME = 4
+/** The fewest cells the lines above and below a code block take. */
+const CODE_RULE_MIN = 12
 
 /**
  * How many rows a line takes when the terminal wraps it at `width` cells: at
@@ -92,8 +92,8 @@ export function wrappedRows(line: string, width: number): number {
 
 /**
  * The rows a rich reply takes beyond an estimate that counts each source line
- * wrapped at `counted` cells: a code line or a table's header is wrapped in
- * less room than that.
+ * wrapped at `counted` cells: a code line or a table's header may be wrapped
+ * in less room than that.
  */
 export function extraRowsOf(text: string, columns: number, counted: number): number {
   const room = roomOf(columns)
@@ -101,7 +101,7 @@ export function extraRowsOf(text: string, columns: number, counted: number): num
   let extra = 0
   for (const block of parseBlocks(text)) {
     if (block.kind === 'code') {
-      for (const line of block.lines) extra += Math.max(0, wrappedRows(line, room - CODE_FRAME) - known(line))
+      for (const line of block.lines) extra += Math.max(0, wrappedRows(line, room) - known(line))
     } else if (block.kind === 'table' && block.head.length > 0) {
       const widths = widthsOf(block.head, block.rows, room)
       const tall = Math.max(...widths.map((width, c) => wrappedRows(plain(block.head[c] ?? ''), width + 1)))
@@ -312,12 +312,15 @@ export function drawRich(
       )
     }
     if (block.kind === 'code') {
-      // A line longer than the frame's room is wrapped, never cut. The terminal does it, each line one Text:
-      // it counts wide characters as two, keeps every space, and joins the rows again in a copy it makes.
-      const isLong = block.lines.some(one => cells(one) > room - CODE_FRAME)
+      // A line above and one below, nothing at the sides and no padding: a selection over several rows holds
+      // the code alone. A code line longer than the room is wrapped, never cut. The terminal does it, each line
+      // one Text: it counts wide characters as two, keeps every space, and joins the rows again in a copy it makes.
+      const widest = Math.max(CODE_RULE_MIN, cells(block.lang), ...block.lines.map(one => cells(one.replace(/\t/g, ' '.repeat(8)))))
+      const rule = <Text color={RICH.LINE}>{'─'.repeat(Math.min(room, widest))}</Text>
 
       return (
-        <Box key={key} flexDirection="column" marginTop={1} paddingX={1} borderStyle="round" borderColor={RICH.LINE} alignSelf="flex-start" {...(isLong ? { width: room } : {})}>
+        <Box key={key} flexDirection="column" marginTop={1} alignSelf="flex-start" {...(widest > room ? { width: room } : {})}>
+          {rule}
           {block.lang !== '' && <Text color={RICH.MUTED}>{block.lang}</Text>}
           {block.lines.map((one, n) =>
             // An empty Text takes no row: a blank line is a Box one row high.
@@ -329,6 +332,7 @@ export function drawRich(
               </Text>
             ),
           )}
+          {rule}
         </Box>
       )
     }
