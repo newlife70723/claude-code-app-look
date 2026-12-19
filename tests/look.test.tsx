@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 test('a tool call is one quiet line, and a lookup result is folded away', async ($, on) => {
@@ -358,4 +358,126 @@ test('with task marks, a numbered tag line is a plain button drawn as written, n
   for (let turn = 0; turn < 50; turn++) await Promise.resolve()
   expect(fills).toEqual(['[TASK-A][41] old words', '[40] old words'])
   await reply.unmount()
+})
+
+/** Draws a bubble with a given environment: the texts of its top and bottom rows. */
+async function stripsOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<(string | undefined)[]> {
+  mock.env(on, variables)
+  const bubble = await $.ui.mount({
+    plugin: 'app-look',
+    surface: 'terminal',
+    component: 'UserMessage',
+    requestId: 's1',
+    viewport: { columns: 80, rows: 30 },
+    props: { text: 'hello', origin: { kind: 'composer' }, isExpanded: false } as never,
+  })
+  const strips = (await bubble.findAll({ type: 'Text' })).filter(one => one.props.color === '#343b4a').map(one => one.text)
+  await bubble.unmount()
+
+  return strips
+}
+
+// "hello" is 5 cells, and 3 of padding on each side: 11 wide.
+test('in Apple Terminal the bubble is closed with half blocks, as wide as its ground', async ($, on) => {
+  expect(await stripsOf($, on, { TERM_PROGRAM: 'Apple_Terminal' })).toEqual(['\u2584'.repeat(11), '\u2580'.repeat(11)])
+})
+
+const ROUNDED = [`\u{1FB48}${'\u{1FB2D}'.repeat(9)}\u{1FB3D}`, `\u{1FB63}${'\u{1FB02}'.repeat(9)}\u{1FB58}`]
+
+test('in Windows Terminal (no TERM_PROGRAM) the bubble keeps its rounded shape', async ($, on) => {
+  expect(await stripsOf($, on, { WT_SESSION: 'x' })).toEqual(ROUNDED)
+})
+
+test('another macOS terminal keeps the rounded shape', async ($, on) => {
+  expect(await stripsOf($, on, { TERM_PROGRAM: 'iTerm.app' })).toEqual(ROUNDED)
+})
+
+/** Draws a message and gives the files the log was written to. */
+async function logFiles($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<string[]> {
+  const files: string[] = []
+  mock.clock(on)
+  on('fs.read', () => ({ value: 'before\n' }) as never)
+  on('fs.write', (_, e) => {
+    files.push(e.path)
+    expect(e.text).toMatch(/^before\n.*drawn s1/)
+
+    return { value: undefined }
+  })
+  await stripsOf($, on, variables)
+  for (let turn = 0; turn < 100; turn++) await Promise.resolve()
+
+  return files
+}
+
+test('on macOS the log is written under HOME, with a / path', async ($, on) => {
+  expect(await logFiles($, on, { HOME: '/Users/someone' })).toEqual(['/Users/someone/.claude/app-look-log.txt'])
+})
+
+test('on Windows the log stays under USERPROFILE, also where HOME is set', async ($, on) => {
+  const [file = '', ...others] = await logFiles($, on, { USERPROFILE: 'C:\\Users\\someone', HOME: '/c/Users/someone' })
+  expect(others).toEqual([])
+  // Run on macOS or Linux, the kit puts its own folder before a Windows path.
+  expect(file.slice(file.indexOf('C:'))).toBe('C:\\Users\\someone\\.claude\\app-look-log.txt')
+})
+
+/** A session with a draft in its prompt: the commands run for its picture, as the clock goes. */
+async function watched($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], platform: string, stdout: string) {
+  const clock = mock.clock(on)
+  const world = { draft: 'look at [Image #7]', argvs: [] as string[][], placed: [] as string[] }
+  on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '', platform } }) as never)
+  on('session.id', () => ({ value: 'sess-1' }) as never)
+  on('prompt.read', () => ({ value: { text: world.draft } }) as never)
+  on('process.run', (_, e) => {
+    world.argvs.push([...e.argv])
+
+    return { value: { exitCode: 0, stdout, stderr: '' } } as never
+  })
+  on('ui.place', (_, e) => {
+    world.placed.push(e.id)
+
+    return { value: { isPlaced: true, requestId: e.id } } as never
+  })
+  await $.session.start({ cwd: '/work', isInteractive: true, surface: 'terminal' } as never)
+  const pass = async (times: number): Promise<void> => {
+    for (let one = 0; one < times; one++) {
+      await clock.advance(700)
+      for (let turn = 0; turn < 100; turn++) await Promise.resolve()
+    }
+  }
+
+  return { world, pass }
+}
+
+const CELL = `2 1 ${'IAAAAP8AAAD/AAAA'.repeat(2)}\n`
+
+test('on macOS a pasted picture is made into cells by osascript, once, and shown', async ($, on) => {
+  const { world, pass } = await watched($, on, 'macos', CELL)
+  await pass(4)
+  expect(world.argvs).toHaveLength(1)
+  const [program, , language, script, ...rest] = world.argvs[0] ?? []
+  expect([program, language, ...rest]).toEqual(['/usr/bin/osascript', 'JavaScript', '7', 'sess-1'])
+  expect(script).toMatch(/\/scripts\/thumb\.js$/)
+  expect(world.placed).toEqual(['pasted-7-1'])
+})
+
+test('on macOS a number with no picture is tried three times, and again once it was taken out', async ($, on) => {
+  const { world, pass } = await watched($, on, 'macos', 'none\n')
+  await pass(8)
+  expect(world.argvs).toHaveLength(3)
+  expect(world.placed).toEqual([])
+  world.draft = ''
+  await pass(1)
+  world.draft = '[Image #7]'
+  await pass(1)
+  expect(world.argvs).toHaveLength(4)
+})
+
+test('on Windows the picture is still made by PowerShell, with the same arguments, and looked for until found', async ($, on) => {
+  const { world, pass } = await watched($, on, 'windows', 'none\n')
+  await pass(5)
+  expect(world.argvs).toHaveLength(5)
+  const [script] = (world.argvs[0] ?? []).splice(6, 1)
+  expect(world.argvs[0]).toEqual(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', '-Number', '7'])
+  expect(script).toMatch(/\/scripts\/thumb\.ps1$/)
 })

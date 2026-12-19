@@ -360,12 +360,20 @@ function rowsOf(text: string, width: number): number {
   return rows
 }
 
+/** The log's file: under the Windows profile where there is one, else under HOME. */
+async function logPath($: EngineInterface): Promise<string | undefined> {
+  const profile = await $.env.get('USERPROFILE')
+  if (profile !== undefined) return `${profile}\\.claude\\app-look-log.txt`
+  const home = await $.env.get('HOME')
+
+  return home === undefined ? undefined : `${home}/.claude/app-look-log.txt`
+}
+
 function logTop($: EngineInterface, line: string): void {
   top.writes = top.writes
     .then(async () => {
-      const home = await $.env.get('USERPROFILE')
-      if (home === undefined) return
-      const path = `${home}\\.claude\\app-look-log.txt`
+      const path = await logPath($)
+      if (path === undefined) return
       const had = await $.fs.read(path).catch(() => '')
       const now = await $.clock.now()
       await $.fs.write(path, `${had.slice(-12_000)}${new Date(now).toISOString().slice(11, 23)} ${line.slice(0, 240)}\n`)
@@ -388,12 +396,16 @@ async function bringToTop($: EngineInterface, id: string, from: string, waits: r
 
 // A picture pasted into the prompt shows small above it, until it is sent or
 // taken out again: the draft is read every moment for "[Image #N]", and the
-// newest one named there is drawn from cells (scripts/thumb.ps1 makes them).
+// newest one named there is drawn from cells (scripts/thumb.ps1 makes them, on
+// macOS scripts/thumb.js).
 const thumb = {
   // The image on show, by its number; 0 for none.
   number: 0,
   // The number being made into cells, so it is made once.
   making: 0,
+  // On macOS: the number no picture was found for, and how many times.
+  missing: 0,
+  misses: 0,
   columns: 0,
   rows: 0,
   cells: '',
@@ -420,6 +432,31 @@ async function placeThumb($: EngineInterface): Promise<void> {
   $.ui.invalidate('ui.render')
 }
 
+/** A number no picture is found for is tried this often on macOS, then left until the prompt names another. */
+const MAX_MISSES = 3
+
+/** What makes the picture's cells: PowerShell, or on macOS its own osascript. */
+async function thumbCommand($: EngineInterface, number: number, isMac: boolean): Promise<string[]> {
+  if (isMac) {
+    // The session's id: its pictures are kept in a folder of that name.
+    const session = await $.session.id().catch(() => '')
+
+    return ['/usr/bin/osascript', '-l', 'JavaScript', `${$.plugin.root}/scripts/thumb.js`, String(number), session]
+  }
+
+  return [
+    'powershell.exe',
+    '-NoProfile',
+    '-NonInteractive',
+    '-ExecutionPolicy',
+    'Bypass',
+    '-File',
+    `${$.plugin.root}/scripts/thumb.ps1`,
+    '-Number',
+    String(number),
+  ]
+}
+
 async function watchDraft($: EngineInterface): Promise<void> {
   const box = await $.prompt.read().catch(() => undefined)
   if (box === undefined) return
@@ -427,6 +464,7 @@ async function watchDraft($: EngineInterface): Promise<void> {
   const last = named[named.length - 1]
   const number = last === undefined ? 0 : Number(last[1])
   if (number === 0) {
+    thumb.missing = 0
     if (thumb.number !== 0 || thumb.making !== 0) {
       thumb.number = 0
       thumb.making = 0
@@ -437,28 +475,22 @@ async function watchDraft($: EngineInterface): Promise<void> {
     return
   }
   if (number === thumb.number || number === thumb.making) return
+  if (number === thumb.missing && thumb.misses >= MAX_MISSES) return
   thumb.making = number
-  const ran = await $.process
-    .run(
-      [
-        'powershell.exe',
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        `${$.plugin.root}/scripts/thumb.ps1`,
-        '-Number',
-        String(number),
-      ],
-      { timeoutMs: 20_000 },
-    )
-    .catch(() => undefined)
+  const isMac = await $.session.info().then(info => info.platform === 'macos', () => false)
+  const ran = await $.process.run(await thumbCommand($, number, isMac), { timeoutMs: 20_000 }).catch(() => undefined)
   // Taken out of the prompt, or another pasted, while this one was made.
   if (thumb.making !== number) return
   thumb.making = 0
   const found = /^(\d+) (\d+) (\S+)\s*$/.exec(ran?.stdout.trim() ?? '')
-  if (found === null) return
+  if (found === null) {
+    if (isMac) {
+      thumb.misses = thumb.missing === number ? thumb.misses + 1 : 1
+      thumb.missing = number
+    }
+
+    return
+  }
   thumb.number = number
   thumb.columns = Number(found[1])
   thumb.rows = Number(found[2])
@@ -665,6 +697,20 @@ function drawnAt(
   )
 }
 
+/**
+ * The bubble's top and bottom rows, `width` cells each. Apple Terminal's fonts
+ * lack the Symbols for Legacy Computing (it shows a "?" box for each), so
+ * there the strips are ordinary half blocks with square corners.
+ */
+export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: string; below: string } {
+  if (isAppleTerminal) return { above: '▄'.repeat(width), below: '▀'.repeat(width) }
+
+  return {
+    above: `\u{1FB48}${'\u{1FB2D}'.repeat(width - 2)}\u{1FB3D}`,
+    below: `\u{1FB63}${'\u{1FB02}'.repeat(width - 2)}\u{1FB58}`,
+  }
+}
+
 export const register: Register = on => {
 
   on('session.start', ($, e, next) => {
@@ -831,19 +877,22 @@ export const register: Register = on => {
       // Windows Terminal draws itself), ending at each corner in a wedge that
       // slopes from nothing to the strip's height over one cell: about 45
       // degrees. Quarter blocks at the corners, tried first, read as notches.
+      // Apple Terminal cannot draw these glyphs: half blocks there.
       const width = Math.min(longest, room) + 6
+      const terminal = await $.env.get('TERM_PROGRAM').catch(() => undefined)
+      const { above, below } = bubbleStrips(width, terminal === 'Apple_Terminal')
 
       return (
         <Box marginTop={1} width={columns - 1} flexDirection="column">
           {rule}
           <Box justifyContent="flex-end">
             <Box flexDirection="column" width={width}>
-              <Text color={BUBBLE}>{`\u{1FB48}${'\u{1FB2D}'.repeat(width - 2)}\u{1FB3D}`}</Text>
+              <Text color={BUBBLE}>{above}</Text>
               <Box backgroundColor={BUBBLE} paddingX={3} flexDirection="column" width={width}>
                 <Text>{shown.join('\n')}</Text>
                 {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
               </Box>
-              <Text color={BUBBLE}>{`\u{1FB63}${'\u{1FB02}'.repeat(width - 2)}\u{1FB58}`}</Text>
+              <Text color={BUBBLE}>{below}</Text>
             </Box>
           </Box>
         </Box>
