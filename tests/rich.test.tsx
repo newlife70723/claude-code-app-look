@@ -1,9 +1,9 @@
-// Rich replies (hooks/rich.tsx): the look of Eric's look-probe, drawn inside app-look's own reply
+// Rich replies (hooks/rich.tsx): the look of the look-probe, drawn inside app-look's own reply
 // handling (task edges, tag-line references, blank rows). The reply below is the probe's own test reply.
 
 import { expect, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
-import { parseBlocks, RICH, widthsOf } from '../hooks/rich'
+import { extraRowsOf, parseBlocks, RICH, widthsOf, wrappedRows } from '../hooks/rich'
 
 const REPLY = [
   '── [fe-keys] #1840 ──',
@@ -144,4 +144,100 @@ test('the parser and the table widths, as in the probe', () => {
   // Each column as wide as its widest cell (wide characters two), the widest shrunk until the table fits.
   expect(widthsOf(['a', '動作'], [['1', '再登入一次']], 80)).toEqual([3, 10])
   expect(widthsOf(['x', 'y'], [['1', 'a'.repeat(60)]], 30)).toEqual([3, 20])
+})
+
+// At 80 columns a code line has 72 cells: 80, less 4 around the reply, less 4 of the frame.
+const narrow = (text: string, requestId: string) => ({ ...(site(text, requestId) as object), viewport: { columns: 80, rows: 40 } }) as never
+
+const CODE_LINES = {
+  ascii: `curl --header "a:  b" https://example.com/${'0123456789'.repeat(12)} --end`,
+  cjk: `    ${'這是一行很長的中文'.repeat(8)}尾`,
+  exact: 'x'.repeat(72),
+  over: 'y'.repeat(73),
+}
+
+test('a long code line is wrapped by the terminal, whole: ASCII and wide characters, its indentation and spaces kept, no "…"', async ($, on) => {
+  engine(on, undefined)
+  const lines = ['short', '', CODE_LINES.ascii, CODE_LINES.cjk, CODE_LINES.exact, CODE_LINES.over]
+  const reply = await $.ui.mount(narrow(['```', ...lines, '```'].join('\n'), 'c1'))
+  const code = (await reply.findAll({ type: 'Text' })).filter(one => one.props.color === RICH.CODE)
+  // One Text a line, exactly the line; the terminal wraps it (never a cut).
+  expect(code.map(one => one.text)).toEqual(lines.filter(line => line !== ''))
+  expect(code.every(one => one.props.wrap === 'wrap')).toBe(true)
+  // The frame takes the room, no more; the empty line is a row of its own.
+  const boxes = await reply.findAll({ type: 'Box' })
+  expect(boxes.find(one => one.props.borderStyle === 'round')?.props.width).toBe(76)
+  expect(boxes.filter(one => one.props.height === 1)).toHaveLength(1)
+  await reply.unmount()
+})
+
+test('a code line exactly at the width stays on one row, in a frame as wide as it', async ($, on) => {
+  engine(on, undefined)
+  const reply = await $.ui.mount(narrow(['```', CODE_LINES.exact, '```'].join('\n'), 'c2'))
+  expect((await reply.find({ type: 'Text', text: CODE_LINES.exact }))?.props.color).toBe(RICH.CODE)
+  expect((await reply.findAll({ type: 'Box' })).find(one => one.props.borderStyle === 'round')?.props.width).toBeUndefined()
+  await reply.unmount()
+})
+
+test('in a window narrower than 40 columns the frame stays inside it, so no character is clipped', async ($, on) => {
+  engine(on, undefined)
+  const reply = await $.ui.mount({ ...(site(['```', CODE_LINES.ascii, '```'].join('\n'), 'c3') as object), viewport: { columns: 34, rows: 40 } } as never)
+  expect((await reply.findAll({ type: 'Box' })).find(one => one.props.borderStyle === 'round')?.props.width).toBe(30)
+  await reply.unmount()
+})
+
+test('a long table header is wrapped in its column, whole', async ($, on) => {
+  engine(on, undefined)
+  const heads = ['一個非常長的表格標題需要換行才能顯示完整內容不可以被截斷', 'A long header that says many things and then some more END']
+  const reply = await $.ui.mount(narrow([`| ${heads.join(' | ')} |`, '|---|---|', '| 1 | 2 |'].join('\n'), 'h1'))
+  const drawn = (await reply.findAll({ type: 'Text' })).filter(one => one.props.color === RICH.ACCENT && one.props.weight === 'bold')
+  expect(drawn.map(one => one.text)).toEqual(heads)
+  expect(drawn.every(one => one.props.wrap === 'wrap')).toBe(true)
+  await reply.unmount()
+})
+
+test('the rows a wrapped line takes: words at spaces, a long word inside, wide characters two cells', () => {
+  expect(wrappedRows('', 72)).toBe(1)
+  expect(wrappedRows(CODE_LINES.exact, 72)).toBe(1)
+  expect(wrappedRows(CODE_LINES.over, 72)).toBe(2)
+  expect(wrappedRows('字'.repeat(36), 72)).toBe(1)
+  expect(wrappedRows('字'.repeat(37), 72)).toBe(2)
+  // A wide character does not fit the last cell of a row: it goes to the next.
+  expect(wrappedRows('字'.repeat(4), 5)).toBe(2)
+  expect(wrappedRows('aaaa bbbb cccc', 9)).toBe(2)
+  // Counted at 78 cells a 75-cell line is one row; in the frame it is two. One that fits adds nothing.
+  expect(extraRowsOf(['```', 'z'.repeat(75), 'short', '```'].join('\n'), 80, 78)).toBe(1)
+  expect(extraRowsOf('z'.repeat(75), 80, 78)).toBe(0)
+  expect(extraRowsOf(['| a | b |', '|---|---|', '| 1 | 2 |'].join('\n'), 80, 78)).toBe(0)
+  // A short header over a wide table: its column is narrow, so it takes more rows than its line.
+  const wide = `| x | ${'some long words '.repeat(3)}| y |`
+  expect(extraRowsOf([wide, '|---|---|---|', `| ${'a'.repeat(60)} | ${'b'.repeat(60)} | c |`].join('\n'), 80, 78)).toBe(1)
+})
+
+test('the blank rows under a reply are fewer by the rows its wrapped code takes', async ($, on) => {
+  engine(on, undefined)
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('ui.scroll', () => ({}) as never)
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const viewport = { columns: 80, rows: 40, isFullscreen: true }
+  let turn = 0
+  const blankUnder = async (line: string): Promise<number> => {
+    turn += 1
+    await $.turn.start({ text: 'go', turnId: `t${turn}` })
+    const submitting = $.prompt.submit({ text: 'go', origin: { kind: 'composer' }, wait: false } as never)
+    for (let one = 0; one < 20; one++) await Promise.resolve()
+    const bubble = await $.ui.mount({ plugin: 'app-look', surface: 'terminal', component: 'UserMessage', requestId: `u${turn}`, viewport, props: { text: 'go', origin: { kind: 'composer' }, isExpanded: false } as never })
+    await submitting
+    await bubble.unmount()
+    const reply = await $.ui.mount({ ...(site(['```', line, '```'].join('\n'), `a${turn}`) as object), viewport } as never)
+    const heights = (await reply.findAll({ type: 'Box' })).map(one => one.props.height).filter((one): one is number => typeof one === 'number')
+    await reply.unmount()
+
+    return heights.at(-1) ?? 0
+  }
+  const fits = await blankUnder('z'.repeat(70))
+  expect(fits).toBeGreaterThan(0)
+  expect(await blankUnder('z'.repeat(75))).toBe(fits - 1)
+  // Four rows drawn, where its line counted at 78 cells is three (220 / 78).
+  expect(await blankUnder('z'.repeat(220))).toBe(fits - 3)
 })

@@ -1,6 +1,5 @@
-// Rich replies: a reply's Markdown drawn again block by block, as Eric's look-probe drew it
-// (C:\Users\Eric\claude-probes\look-probe, kept there unchanged as the reference): the tag line as
-// a chip in the task's colour, headings with a colour bar, tables framed with a header ground,
+// Rich replies: a reply's Markdown drawn again block by block, as the look-probe drew it: the tag
+// line as a chip in the task's colour, headings with a colour bar, tables framed with a header ground,
 // warning quotes, lists with an amber mark, code in a round frame. Colours, widths and the parser
 // are the probe's; app-look draws the rest around it (task edge, reading width, blank rows).
 // /app-look rich off gives app-look's plain drawing back; /app-look rich on again.
@@ -43,7 +42,8 @@ function cells(text: string): number {
     if (c === 0x200d || (c >= 0xfe00 && c <= 0xfe0f)) continue
     const isWide =
       (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
-      (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff)
+      (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1faff) ||
+      (c >= 0x20000 && c <= 0x3fffd)
     n += isWide ? 2 : 1
   }
 
@@ -53,16 +53,63 @@ function cells(text: string): number {
 /** A text without its Markdown marks, for measuring. */
 const plain = (text: string): string => text.replace(/\*\*/g, '').replace(/`/g, '')
 
-/** A text cut to `room` cells (… at the end), counting wide characters as two. */
-function cutTo(text: string, room: number): string {
-  if (cells(text) <= room) return text
-  let out = ''
-  for (const ch of text) {
-    if (cells(out + ch) > room - 1) break
-    out += ch
+/** The cells a reply's blocks may take, `columns` being what the reply has (a window narrower than 20 is taken as 20). */
+const roomOf = (columns: number): number => Math.min(Math.max(20, columns) - 4, 120)
+
+/** The cells a code line may take: the room less the frame and its padding. */
+const CODE_FRAME = 4
+
+/**
+ * How many rows a line takes when the terminal wraps it at `width` cells: at
+ * spaces, every space kept, a word longer than a row broken inside.
+ */
+export function wrappedRows(line: string, width: number): number {
+  let rows = 1
+  let used = 0
+  for (const piece of line.match(/\s|\S+/g) ?? []) {
+    const size = cells(piece)
+    if (used + size <= width) {
+      used += size
+      continue
+    }
+    if (size <= width) {
+      rows += 1
+      used = size
+      continue
+    }
+    for (const ch of piece) {
+      const one = cells(ch)
+      if (used + one > width) {
+        rows += 1
+        used = 0
+      }
+      used += one
+    }
   }
 
-  return `${out}…`
+  return rows
+}
+
+/**
+ * The rows a rich reply takes beyond an estimate that counts each source line
+ * wrapped at `counted` cells: a code line or a table's header is wrapped in
+ * less room than that.
+ */
+export function extraRowsOf(text: string, columns: number, counted: number): number {
+  const room = roomOf(columns)
+  const known = (line: string): number => Math.max(1, Math.ceil(cells(line) / Math.max(10, counted)))
+  let extra = 0
+  for (const block of parseBlocks(text)) {
+    if (block.kind === 'code') {
+      for (const line of block.lines) extra += Math.max(0, wrappedRows(line, room - CODE_FRAME) - known(line))
+    } else if (block.kind === 'table' && block.head.length > 0) {
+      const widths = widthsOf(block.head, block.rows, room)
+      const tall = Math.max(...widths.map((width, c) => wrappedRows(plain(block.head[c] ?? ''), width + 1)))
+      extra += Math.max(0, tall - known(block.head.join(' | ')))
+    }
+  }
+
+  return extra
 }
 
 const rowOf = (line: string): string[] => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim())
@@ -200,7 +247,7 @@ export function drawRich(
   press?: { key: string; label: string; onPress: () => void },
 ): RenderElement {
   const { Box, Button, Text } = $.ui.resolve(e)
-  const room = Math.min(Math.max(40, columns) - 4, 120)
+  const room = roomOf(columns)
   let task = ''
 
   const body = parseBlocks(text).map((block, at) => {
@@ -265,14 +312,23 @@ export function drawRich(
       )
     }
     if (block.kind === 'code') {
+      // A line longer than the frame's room is wrapped, never cut. The terminal does it, each line one Text:
+      // it counts wide characters as two, keeps every space, and joins the rows again in a copy it makes.
+      const isLong = block.lines.some(one => cells(one) > room - CODE_FRAME)
+
       return (
-        <Box key={key} flexDirection="column" marginTop={1} paddingX={1} borderStyle="round" borderColor={RICH.LINE} alignSelf="flex-start">
+        <Box key={key} flexDirection="column" marginTop={1} paddingX={1} borderStyle="round" borderColor={RICH.LINE} alignSelf="flex-start" {...(isLong ? { width: room } : {})}>
           {block.lang !== '' && <Text color={RICH.MUTED}>{block.lang}</Text>}
-          {block.lines.map((one, n) => (
-            <Text key={`${key}-${n}`} color={RICH.CODE}>
-              {cutTo(one, room - 4)}
-            </Text>
-          ))}
+          {block.lines.map((one, n) =>
+            // An empty Text takes no row: a blank line is a Box one row high.
+            one === '' ? (
+              <Box key={`${key}-${n}`} height={1} />
+            ) : (
+              <Text key={`${key}-${n}`} color={RICH.CODE} wrap="wrap">
+                {one}
+              </Text>
+            ),
+          )}
         </Box>
       )
     }
@@ -294,8 +350,8 @@ export function drawRich(
           <Box flexDirection="row" backgroundColor={RICH.HEAD_GROUND}>
             {widths.map((width, c) => (
               <Box key={`${key}-h${c}`} width={width + 3} paddingX={1}>
-                <Text weight="bold" color={RICH.ACCENT}>
-                  {cutTo(plain(block.head[c] ?? ''), width)}
+                <Text weight="bold" color={RICH.ACCENT} wrap="wrap">
+                  {plain(block.head[c] ?? '')}
                 </Text>
               </Box>
             ))}

@@ -1,6 +1,6 @@
 import type { EngineInterface, Register, RenderComponent, RenderElement, ResolveInput } from 'claude-code'
 import type { TaskMark, TaskMarks } from '../types'
-import { drawRich, isRichOn, rich, RICH_STORE } from './rich'
+import { drawRich, extraRowsOf, isRichOn, rich, RICH_STORE } from './rich'
 
 // The terminal's conversation, laid out the way the Claude Code app lays it:
 //   - what the person typed is a bubble on the right;
@@ -952,6 +952,9 @@ export const register: Register = on => {
 
   // A reply: clean text at a reading width, no bullet.
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
+    // The width the reply's rows are estimated at, and the rows its wrapped code and headers take beyond that.
+    const counted = Math.min((e.viewport?.columns ?? 80) - 2, READING_COLUMNS)
+    let extra = 0
     const node = await (async () => {
       if (e.surface !== 'terminal' || e.props.isSummary === true || e.props.text.trim() === '') return next(e)
       const { Box, Button, Markdown, Text } = $.ui.resolve(e)
@@ -983,7 +986,12 @@ export const register: Register = on => {
             </Box>
           )
         }
-        if (isRich) return drawRich($, e, text, marksNow, (e.viewport?.columns ?? 100) - less, marginTop > 0 && e.props.isFirstOfReply, press)
+        if (isRich) {
+          const room = (e.viewport?.columns ?? 100) - less
+          extra += extraRowsOf(text, room, counted)
+
+          return drawRich($, e, text, marksNow, room, marginTop > 0 && e.props.isFirstOfReply, press)
+        }
 
         return drawnAt($, e, parts, width, wide, outer, marginTop)
       }
@@ -1047,7 +1055,7 @@ export const register: Register = on => {
 
       return next(e)
     })
-    const rows = e.surface === 'terminal' ? spaceUnder($, e, 1 + rowsOf(e.props.text, Math.min((e.viewport?.columns ?? 80) - 2, READING_COLUMNS))) : 0
+    const rows = e.surface === 'terminal' ? spaceUnder($, e, 1 + rowsOf(e.props.text, counted) + extra) : 0
     if (rows === 0) return node
     const { Box } = $.ui.resolve(e)
 
