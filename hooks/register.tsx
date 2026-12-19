@@ -721,22 +721,6 @@ function drawnAt(
   )
 }
 
-/**
- * The bubble's top and bottom rows, `width` cells each. Undefined in Apple
- * Terminal: its fonts lack the Symbols for Legacy Computing (a "?" box for
- * each), and a half block does not meet the ground of the row beside it there
- * (a dark line between them), so the bubble is closed with whole rows of its
- * own ground instead.
- */
-export function bubbleStrips(width: number, isAppleTerminal: boolean): { above: string; below: string } | undefined {
-  if (isAppleTerminal) return undefined
-
-  return {
-    above: `\u{1FB48}${'\u{1FB2D}'.repeat(width - 2)}\u{1FB3D}`,
-    below: `\u{1FB63}${'\u{1FB02}'.repeat(width - 2)}\u{1FB58}`,
-  }
-}
-
 export const register: Register = on => {
 
   // /app-look rich on|off: rich replies (hooks/rich.tsx) or app-look's plain drawing; kept in the store.
@@ -920,18 +904,13 @@ export const register: Register = on => {
       const longest = Math.max(...(typed?.map(typedTextOf) ?? shown).map(widthOf), hidden > 0 ? 28 : 0)
       const rule = <Text dimColor>{'─'.repeat(Math.max(1, columns - 2))}</Text>
 
-      // A filled, rounded rectangle with no outline, the text padded inside it.
-      // A terminal fills whole cells, so the shape is drawn with part-filled
-      // glyphs in the bubble's color: a half-height strip above and below the
-      // text, a third of a row high (Symbols for Legacy Computing, which
-      // Windows Terminal draws itself), ending at each corner in a wedge that
-      // slopes from nothing to the strip's height over one cell: about 45
-      // degrees. Quarter blocks at the corners, tried first, read as notches.
-      // Apple Terminal cannot draw these glyphs: whole rows of the ground there.
+      // A filled rectangle with no outline, the text padded inside it, closed
+      // with a whole row of its own ground above and below: the same in every
+      // terminal. Part-filled glyphs for its edges need a font that has them
+      // (Apple Terminal drew the rounded corners as "?" boxes), and a half
+      // block does not always meet the ground of the row beside it.
       const inner = Math.min(longest, room)
       const width = inner + 6
-      const terminal = await $.env.get('TERM_PROGRAM').catch(() => undefined)
-      const strips = bubbleStrips(width, terminal === 'Apple_Terminal')
       // The blank row above, the rule, the rows that close the bubble, and its lines as they wrap.
       tall = 4 + (hidden > 0 ? 1 : 0)
       for (const row of typed ?? []) tall += typedHeightOf(row, inner)
@@ -941,13 +920,9 @@ export const register: Register = on => {
         <Box marginTop={1} width={columns - 1} flexDirection="column">
           {rule}
           <Box justifyContent="flex-end">
-            <Box flexDirection="column" width={width}>
-              {strips !== undefined && <Text color={BUBBLE}>{strips.above}</Text>}
-              <Box backgroundColor={BUBBLE} paddingX={3} paddingY={strips === undefined ? 1 : 0} flexDirection="column" width={width}>
-                {body(inner)}
-                {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
-              </Box>
-              {strips !== undefined && <Text color={BUBBLE}>{strips.below}</Text>}
+            <Box backgroundColor={BUBBLE} paddingX={3} paddingY={1} flexDirection="column" width={width}>
+              {body(inner)}
+              {hidden > 0 && <Text dimColor>{`... ${hidden} more lines (ctrl+o)`}</Text>}
             </Box>
           </Box>
         </Box>

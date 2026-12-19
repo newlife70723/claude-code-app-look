@@ -375,8 +375,8 @@ test('with task marks, a numbered tag line is a plain button drawn as written, n
   await reply.unmount()
 })
 
-/** Draws a bubble with a given environment: the texts of its top and bottom rows. */
-async function stripsOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<(string | undefined)[]> {
+/** Draws "hello" with a given environment: the grounds of the bubble's colour, and its texts. */
+async function bubbleOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<{ grounds: unknown[][]; texts: (string | undefined)[] }> {
   mock.env(on, variables)
   const bubble = await $.ui.mount({
     plugin: 'app-look',
@@ -386,38 +386,27 @@ async function stripsOf($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
     viewport: { columns: 80, rows: 30 },
     props: { text: 'hello', origin: { kind: 'composer' }, isExpanded: false } as never,
   })
-  const strips = (await bubble.findAll({ type: 'Text' })).filter(one => one.props.color === '#343b4a').map(one => one.text)
+  const grounds = (await bubble.findAll({ type: 'Box' })).filter(one => one.props.backgroundColor === '#343b4a').map(one => [one.props.width, one.props.paddingX, one.props.paddingY])
+  const texts = (await bubble.findAll({ type: 'Text' })).map(one => one.text)
   await bubble.unmount()
 
-  return strips
+  return { grounds, texts }
 }
 
-// "hello" is 5 cells, and 3 of padding on each side: 11 wide.
-test('in Apple Terminal the bubble is closed with whole rows of its ground: no half blocks, so no seam', async ($, on) => {
-  expect(await stripsOf($, on, { TERM_PROGRAM: 'Apple_Terminal' })).toEqual([])
-  const bubble = await $.ui.mount({
-    plugin: 'app-look',
-    surface: 'terminal',
-    component: 'UserMessage',
-    requestId: 's2',
-    viewport: { columns: 80, rows: 30 },
-    props: { text: 'hello', origin: { kind: 'composer' }, isExpanded: false } as never,
+for (const [name, variables] of [
+  ['Windows Terminal (no TERM_PROGRAM)', { WT_SESSION: 'x', USERPROFILE: 'C:\\Users\\someone' }],
+  ['Apple Terminal', { TERM_PROGRAM: 'Apple_Terminal', HOME: '/Users/someone' }],
+  ['iTerm', { TERM_PROGRAM: 'iTerm.app', HOME: '/Users/someone' }],
+  ['tmux', { TERM_PROGRAM: 'tmux', HOME: '/Users/someone' }],
+] as [string, Record<string, string>][]) {
+  test(`${name}: the bubble is one block, closed with whole rows of its ground; no part-filled glyphs`, async ($, on) => {
+    const { grounds, texts } = await bubbleOf($, on, variables)
+    // "hello" is 5 cells, and 3 of padding on each side: 11 wide.
+    expect(grounds).toEqual([[11, 3, 1]])
+    expect(texts).toContain('hello')
+    expect(texts.some(text => /[\u2580-\u259f\u{1FB00}-\u{1FBFF}]/u.test(text ?? ''))).toBe(false)
   })
-  const grounds = (await bubble.findAll({ type: 'Box' })).filter(one => one.props.backgroundColor === '#343b4a')
-  expect(grounds.map(one => [one.props.width, one.props.paddingX, one.props.paddingY])).toEqual([[11, 3, 1]])
-  expect(await bubble.findAll({ type: 'Text', text: /[\u2580\u2584]/ })).toHaveLength(0)
-  await bubble.unmount()
-})
-
-const ROUNDED = [`\u{1FB48}${'\u{1FB2D}'.repeat(9)}\u{1FB3D}`, `\u{1FB63}${'\u{1FB02}'.repeat(9)}\u{1FB58}`]
-
-test('in Windows Terminal (no TERM_PROGRAM) the bubble keeps its rounded shape', async ($, on) => {
-  expect(await stripsOf($, on, { WT_SESSION: 'x' })).toEqual(ROUNDED)
-})
-
-test('another macOS terminal keeps the rounded shape', async ($, on) => {
-  expect(await stripsOf($, on, { TERM_PROGRAM: 'iTerm.app' })).toEqual(ROUNDED)
-})
+}
 
 /** Draws a message and gives the files the log was written to. */
 async function logFiles($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], variables: Record<string, string>): Promise<string[]> {
@@ -430,7 +419,7 @@ async function logFiles($: Parameters<TestBody>[0], on: Parameters<TestBody>[1],
 
     return { value: undefined }
   })
-  await stripsOf($, on, variables)
+  await bubbleOf($, on, variables)
   for (let turn = 0; turn < 100; turn++) await Promise.resolve()
 
   return files
